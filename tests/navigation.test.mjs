@@ -151,9 +151,11 @@ test("manifest and archive contain the strictly scoped native reply/live bridge,
   assert.match(source("NOTICE"), /Copyright 2026 Mipawn/);
 });
 
-test("reader has no tracking, timings, visits or local optimistic read writes", () => {
-  assert.doesNotMatch(source("reader.js"), /LDReading|Tracker|tracker\.|sampleReading|reading-sync|linux-do-reader-sync|markRead/);
+test("reader has no tracking, timings, visits, live updates, or presence polling", () => {
+  assert.doesNotMatch(source("reader.js"), /LDReading|Tracker|tracker\.|sampleReading|reading-sync|linux-do-reader-sync|markRead|TopicSession|startTopicLive|renderLiveStatus/);
   assert.doesNotMatch(source("forum.js"), /recordReading|visitTopic|topics\/timings|track_visit=true|Discourse-Track-View/);
+  assert.doesNotMatch(source("live.js"), /TopicSession|\/presence\/get|bus\.subscribe/);
+  assert.doesNotMatch(source("native.js"), /\/presence\/|bus\.subscribe|sharedCursor/);
 });
 
 test("normal topic titles open the tree directly while keeping native modifier clicks", () => {
@@ -171,20 +173,29 @@ test("normal topic titles open the tree directly while keeping native modifier c
   assert.ok(reader.includes('getSentinel: () => $("#reply-section .reply-footer")'));
 });
 
-function readerFixture(feed) {
+function readerFixture(feed, { url = "https://linux.do/", preloaded, preloadedAttr } = {}) {
   const calls = [];
-  const forum = { feedPath: () => "/latest.json", feed: async (...args) => { calls.push(args); return feed(...args); } };
-  const context = vm.createContext({ URL, URLSearchParams, Intl, AbortController, performance: { now: () => 0 },
-    document: { readyState: "loading", addEventListener() {} }, LDForum: forum, LDNavigation: navigationFixture() });
+  const context = vm.createContext({ URL, URLSearchParams, Intl, AbortController, DOMException, setTimeout, clearTimeout,
+    performance: { now: () => 0 }, location: new URL(url),
+    document: { readyState: "loading", addEventListener() {},
+      getElementById(id) {
+        if (id !== "data-preloaded") return null;
+        if (preloadedAttr !== undefined) return { textContent: "", dataset: { preloaded: typeof preloadedAttr === "string" ? preloadedAttr : JSON.stringify(preloadedAttr) } };
+        if (preloaded !== undefined) return { textContent: typeof preloaded === "string" ? preloaded : JSON.stringify(preloaded) };
+        return null;
+      } },
+    LDNavigation: navigationFixture() });
+  vm.runInContext(source("forum.js"), context);
+  context.LDForum.feed = async (...args) => { calls.push(args); return feed(...args); };
   const script = source("reader.js").replace("  const requestedAtStart = requestedURL();", `
     root = { querySelector: () => ({ scrollTop: 0 }) };
-    renderList = renderListFooter = renderFilters = () => {};
+    renderList = renderListFooter = renderFilters = renderChallengeBanner = () => {};
     clearTopic = () => { state.selected = null; state.detail = null; };
-    globalThis.testReader = { state, loadList };
+    globalThis.testReader = { state, loadList, switchFeed };
     const requestedAtStart = false;
   `);
   vm.runInContext(script, context);
-  return { ...context.testReader, calls };
+  return { ...context.testReader, calls, navigate(nextURL) { context.location = new URL(nextURL); } };
 }
 
 test("initial list load does not automatically fetch any topic detail", async () => {
@@ -217,6 +228,74 @@ test("duplicate list pages report no progress but retain the cursor for safety p
   assert.deepEqual(plain(await f.loadList(true)), { progress: false });
   assert.equal(f.state.rows.length, 1);
   assert.equal(f.state.next, "/latest.json");
+});
+
+test("initial homepage load reuses #data-preloaded topic_list without requesting /latest.json", async () => {
+  const flatPayload = {
+    topic_list: JSON.stringify({
+      top_tags: ["ai", "dev"],
+      more_topics_url: "/latest?no_definitions=true&page=1",
+      topics: [{ id: 10, title: "预加载话题", posters: [{ user_id: 2 }], tags: ["ai"] }]
+    }),
+    users: JSON.stringify([{ id: 2, username: "neo", avatar_template: "/a.png" }])
+  };
+  const nestedPayload = {
+    topic_list: JSON.stringify({
+      users: [{ id: 2, username: "neo", avatar_template: "/a.png" }],
+      topic_list: {
+        top_tags: ["ai", "dev"],
+        more_topics_url: "/latest?no_definitions=true&page=1",
+        topics: [{ id: 10, title: "预加载话题", posters: [{ user_id: 2 }], tags: ["ai"] }]
+      }
+    })
+  };
+  for (const options of [
+    { url: "https://linux.do/?ld-reader=1", preloaded: nestedPayload },
+    { url: "https://linux.do/?ld-reader=1", preloaded: flatPayload },
+    { preloadedAttr: { topic_list: flatPayload.topic_list, users: JSON.parse(flatPayload.users) } }
+  ]) {
+    const f = readerFixture(() => ({ rows: [{ id: 99, title: "network" }], tags: [], next: null }), options);
+    const result = await f.loadList(false, false, { usePreloaded: true });
+    assert.deepEqual(plain(result), { progress: true });
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.state.rows.length, 1);
+    assert.equal(f.state.rows[0].title, "预加载话题");
+    assert.equal(f.state.rows[0].author.username, "neo");
+    assert.equal(f.state.next, "/latest.json?no_definitions=true&page=1");
+    assert.equal(f.state.tags.has("ai"), true);
+    // Subsequent manual refresh or feed switch bypasses the consumed preload and hits the network.
+    await f.loadList(false, true);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.state.rows[0].title, "network");
+  }
+});
+
+test("preloaded list reuse skips non-home initial routes, mismatched feeds, and malformed data", async () => {
+  const validPayload = {
+    topic_list: { more_topics_url: "/latest?page=1", topics: [{ id: 10, title: "cached" }] }
+  };
+  // Loaded originally on /t/123, then navigated back to /: DOM preload belongs to /t/123, not /.
+  const offHome = readerFixture(() => ({ rows: [{ id: 1, title: "fresh" }], tags: [], next: null }),
+    { url: "https://linux.do/t/123", preloaded: validPayload });
+  offHome.navigate("https://linux.do/");
+  await offHome.loadList(false, false, { usePreloaded: true });
+  assert.equal(offHome.calls.length, 1);
+  assert.equal(offHome.state.rows[0].title, "fresh");
+
+  // User homepage preference is /hot rather than /latest.
+  const wrongFeed = readerFixture(() => ({ rows: [{ id: 2, title: "latest-net" }], tags: [], next: null }),
+    { preloaded: { topic_list: { more_topics_url: "/hot?page=1", topics: [{ id: 11, title: "hot-cached" }] } } });
+  await wrongFeed.loadList(false, false, { usePreloaded: true });
+  assert.equal(wrongFeed.calls.length, 1);
+  assert.equal(wrongFeed.state.rows[0].title, "latest-net");
+
+  // Missing or malformed #data-preloaded falls back cleanly.
+  for (const preloaded of [undefined, "{bad json", { topic_list: { topics: [] } }]) {
+    const broken = readerFixture(() => ({ rows: [{ id: 3, title: "fallback" }], tags: [], next: null }), { preloaded });
+    await broken.loadList(false, false, { usePreloaded: true });
+    assert.equal(broken.calls.length, 1);
+    assert.equal(broken.state.rows[0].title, "fallback");
+  }
 });
 
 function lifecycleNode(connected = false) {

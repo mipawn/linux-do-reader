@@ -27,6 +27,14 @@
   let headerLogo;
   const pageLoadedAt = Date.now();
   let pageClearedChallenge = false;
+  function normalizedSearch(search) {
+    const params = new URLSearchParams(search || "");
+    params.delete("ld-reader");
+    return params.toString();
+  }
+  const initialDocumentPath = location.pathname;
+  const initialDocumentSearch = normalizedSearch(location.search);
+  let preloadedFeedConsumed = false;
   const $ = (selector) => root.querySelector(selector);
 
   function element(tag, className, content) {
@@ -167,10 +175,39 @@
   // extra request, and custom emoji keep their real upload urls.
   let preloadedOnce;
   function preloaded() {
-    if (preloadedOnce !== undefined) return preloadedOnce;
-    preloadedOnce = null;
-    try { preloadedOnce = parsePayload(document.getElementById?.("data-preloaded")?.textContent) || null; } catch {}
+    if (preloadedOnce) return preloadedOnce;
+    try {
+      const node = document.getElementById?.("data-preloaded");
+      const raw = node?.textContent?.trim() ? node.textContent : (node?.dataset?.preloaded || node?.getAttribute?.("data-preloaded"));
+      preloadedOnce = parsePayload(raw) || null;
+    } catch {
+      preloadedOnce = null;
+    }
     return preloadedOnce;
+  }
+
+  function preloadedFeed(path) {
+    if (preloadedFeedConsumed || initialDocumentPath !== "/" || location.pathname !== "/") return null;
+    if (normalizedSearch(location.search) !== initialDocumentSearch) return null;
+    if (state.view !== "latest" || state.category || state.tag || state.query) return null;
+    const store = preloaded();
+    if (!store || typeof store !== "object") return null;
+    const raw = parsePayload(store.topic_list) || parsePayload(store.topic_list_latest);
+    if (!raw || typeof raw !== "object") return null;
+    const normalized = raw.topic_list ? raw : Array.isArray(raw.topics) ? { topic_list: raw, users: parsePayload(store.users) || [] } : null;
+    if (!normalized) return null;
+    let parsed;
+    try { parsed = forum.parseTopicList?.(normalized) || null; } catch { return null; }
+    if (!parsed?.rows?.length) return null;
+    if (parsed.next) {
+      try {
+        const expectedPath = new URL(path, forum.siteURL).pathname;
+        const actualPath = new URL(parsed.next, forum.siteURL).pathname;
+        if (actualPath !== expectedPath) return null;
+      } catch { return null; }
+    }
+    preloadedFeedConsumed = true;
+    return parsed;
   }
 
   let settingsOnce;
@@ -409,14 +446,12 @@
     else renderReplies();
   }
 
-  function pauseForWrite(error, detail) {
+  function pauseForWrite(error) {
     if (error?.challenge || forum.requestQueue?.activeChallenge?.()) {
-      detail?.live?.pause(forum.requestQueue?.challengeError?.() || error);
       renderChallengeBanner();
       return;
     }
     if (![429, 502, 503, 504].includes(error?.status)) return;
-    detail?.live?.pause(forum.requestQueue.busyError());
     scheduleRecovery();
   }
 
@@ -867,7 +902,6 @@
         </section>
         <section id="reading-pane" class="reading-pane" aria-label="阅读区">
           <div id="reading-toolbar" class="reading-toolbar"><div id="reading-back"></div><div id="reading-actions"></div></div>
-          <div id="live-status" class="live-status" role="status" aria-live="polite" hidden></div>
           <div id="read-scroll" class="read-scroll" tabindex="0" aria-label="话题与回复">
             <div id="reading" class="reading"></div>
           </div>
@@ -898,7 +932,9 @@
     themeToggle.setAttribute("aria-expanded", "false");
     $("#header-actions").append(themeToggle, button("发帖", "new-topic", { className: "new-topic", symbol: "plus" }));
     describeTheme();
-    $("#list-tools").append(button("刷新话题", "refresh", { className: "quiet-icon", symbol: "refresh", iconOnly: true }));
+    const requestLog = button("请求记录", "menu", { value: "requests", className: "text-button" });
+    requestLog.setAttribute("aria-expanded", "false");
+    $("#list-tools").append(requestLog, button("刷新话题", "refresh", { className: "quiet-icon", symbol: "refresh", iconOnly: true }));
     $("#reading-back").append(
       button("返回列表", "back", { className: "mobile-back", symbol: "back" }),
       button("上一篇话题", "step", { className: "quiet-icon", symbol: "up", iconOnly: true, value: "-1" }),
@@ -1033,9 +1069,6 @@
     } else if (state.detail?.moreError) {
       replyPager?.resume();
       loadReplies().catch(() => {});
-    } else if (state.detail?.liveStatus?.error) {
-      if (state.detail.live) state.detail.live.refresh();
-      else startTopicLive(state.detail);
     } else {
       notify("已解除验证暂停，请重新执行刚才的操作。");
     }
@@ -1097,13 +1130,11 @@
     clearTimeout(recoveryTimer);
     if (!state.onScreen || !((state.listError && state.listRetryAt > Date.now()) ||
         (state.topicError && state.topicRetryAt > Date.now()) ||
-        (state.detail?.moreError && state.detail.retryAt > Date.now()) ||
-        (state.detail?.liveStatus?.error && state.detail.liveStatus.retryAt > Date.now()))) return;
+        (state.detail?.moreError && state.detail.retryAt > Date.now()))) return;
     recoveryTimer = setTimeout(() => {
       if (state.listError) renderListFooter();
       if (state.topicError && !state.detail) renderReading();
       if (state.detail?.moreError) renderReplyFooter();
-      if (state.detail?.liveStatus?.error) renderLiveStatus();
       scheduleRecovery();
     }, 1000);
   }
@@ -1122,10 +1153,36 @@
     listPager?.check();
   }
 
-  async function loadList(append = false, keepTopic = false, { background = false } = {}) {
+  async function loadList(append = false, keepTopic = false, { background = false, usePreloaded = false } = {}) {
     if (append && (!state.next || state.listBusy || state.listRetryAt > Date.now())) return;
     if (append && !background) listPager?.consumeAutoBudget();
     const previousCount = append ? state.rows.length : 0;
+    const path = append ? state.next : state.initialFeedPath || forum.feedPath(state.view, state.category, state.tag, state.query, state.categories);
+    if (!append && usePreloaded) {
+      const cached = preloadedFeed(path);
+      if (cached) {
+        listRequest?.abort();
+        state.listGeneration++;
+        listPager?.reset();
+        state.listBusy = false;
+        state.listError = null;
+        state.listChallenge = false;
+        state.listRetryAt = 0;
+        if (!keepTopic) {
+          $("#list-scroll").scrollTop = 0;
+          clearTopic();
+        }
+        const unique = new Map();
+        for (const row of cached.rows) unique.set(row.id, row);
+        state.rows = [...unique.values()];
+        state.next = cached.next;
+        rememberTags(cached.tags);
+        state.challengeCleared = false;
+        renderChallengeBanner();
+        renderList();
+        return { progress: state.rows.length > previousCount };
+      }
+    }
     if (!append) {
       state.listGeneration++;
       listPager?.reset();
@@ -1133,7 +1190,6 @@
     listRequest?.abort();
     const controller = new AbortController();
     listRequest = controller;
-    const path = append ? state.next : state.initialFeedPath || forum.feedPath(state.view, state.category, state.tag, state.query, state.categories);
     state.listBusy = true;
     state.listError = null;
     state.listChallenge = false;
@@ -1192,7 +1248,7 @@
     imagePreview?.close({ restoreFocus: false });
     polls?.destroy();
     polls = null;
-    state.detail?.live?.stop();
+    if (state.detail) nativeClient?.cancelReply?.(state.detail.data.id);
     topicRequest?.abort();
     state.selected = null;
     state.topicBusy = false;
@@ -1212,15 +1268,15 @@
     $(".shell").dataset.reading = "true";
   }
 
-  async function selectTopic(topic, activate = true, initialFloor) {
+  async function selectTopic(topic, activate = true, initialFloor, { force = false } = {}) {
     if (activate) openTopicInView();
     closeMenu();
-    if (state.selected?.id === topic.id && (state.detail || state.topicBusy)) return;
+    if (state.selected?.id === topic.id && (state.topicBusy || (!force && state.detail))) return;
     clearInteractionTimers();
     imagePreview?.close({ restoreFocus: false });
     polls?.destroy();
     polls = null;
-    state.detail?.live?.stop();
+    if (state.detail) nativeClient?.cancelReply?.(state.detail.data.id);
     topicRequest?.abort();
     const controller = new AbortController();
     topicRequest = controller;
@@ -1249,7 +1305,6 @@
       state.challengeCleared = false;
       renderChallengeBanner();
       renderReading();
-      startTopicLive(state.detail);
       if (initialFloor && initialFloor > 1) focusPost(initialFloor, false);
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -1266,44 +1321,10 @@
 
   function getNativeClient() {
     if (!nativeClient) {
-      if (!globalThis.LDLive) throw new Error("请重新加载扩展并刷新首页，以启用原版回复与实时消息。");
+      if (!globalThis.LDLive) throw new Error("请重新加载扩展并刷新首页，以启用原版回复功能。");
       nativeClient = new globalThis.LDLive.NativeClient();
     }
     return nativeClient;
-  }
-
-  function startTopicLive(detail) {
-    if (!state.onScreen || state.detail !== detail) return;
-    try {
-      detail.live = new globalThis.LDLive.TopicSession({
-        client: getNativeClient(), forum, detail,
-        isVisible: () => state.onScreen && state.detail === detail && !document.hidden && navigation.readerRoute(location.pathname),
-        currentUserId: state.user?.id, presenceEnabled: true,
-        onStatus: live => {
-          if (state.detail !== detail) return;
-          detail.liveStatus = live;
-          renderLiveStatus();
-          renderChallengeBanner();
-          if (!live.busy) {
-            maybeLoadSortedPage();
-            replyPager?.check();
-          }
-          scheduleRecovery();
-        },
-        onChange: ({ opChanged }) => {
-          if (state.detail !== detail || !state.onScreen) return;
-          if (opChanged) refreshReadingView();
-          else {
-            $("#topic-metrics")?.replaceWith(topicMetrics(detail));
-            renderReplies();
-          }
-        }
-      });
-      void detail.live.start();
-    } catch (error) {
-      detail.liveStatus = { phase: "paused", error: error.message, users: [], count: 0 };
-      renderLiveStatus();
-    }
   }
 
   function refreshReadingView() {
@@ -1318,51 +1339,6 @@
     if (replacement) viewport.scrollTop += replacement.getBoundingClientRect().top - offset;
     else viewport.scrollTop = position;
     replyPager?.captureScrollPosition();
-  }
-
-  function renderLiveStatus() {
-    if (!root) return;
-    const bar = $("#live-status");
-    if (!bar) return;
-    const detail = state.detail;
-    bar.hidden = !detail;
-    bar.replaceChildren();
-    if (!detail) return;
-    const live = detail.liveStatus || { phase: "connecting", users: [], count: 0 };
-    const seconds = Math.max(0, Math.ceil(((live.retryAt || 0) - Date.now()) / 1000));
-    const message = live.error ? `实时更新已暂停 · ${recoveryMessage(live.error, live.retryAt)}`
-      : live.phase === "connecting" ? "正在连接原版实时消息…"
-      : live.pending ? `等待更新 ${live.pending} 条回复` : live.busy && !live.presenceBusy ? "正在同步实时状态…" : "原版消息通道 · 新回复自动更新";
-    bar.append(element("span", live.error ? "live-message error" : "live-message", message));
-    const typing = element("span", "live-presence");
-    typing.setAttribute("aria-label", "正在回复状态");
-    if (live.presenceBusy) {
-      typing.classList.add("muted");
-      typing.append("正在同步正在回复状态…");
-    } else if (live.presenceError || live.presenceUnavailable) {
-      typing.classList.add("muted");
-      typing.append(live.presenceError || "原站未提供正在回复状态。");
-    } else if (live.presenceReady && live.count > 0) {
-      for (const user of (live.users || []).slice(0, 5)) typing.append(avatar(user, 20));
-      const names = (live.users || []).slice(0, 3).map(user => user.display_username || user.username).filter(Boolean).join("、");
-      typing.append(element("span", "", names ? `${names}${live.count > 3 ? ` 等 ${live.count} 人` : ""}正在回复…` : `${live.count} 人正在回复…`));
-    } else {
-      typing.classList.add("muted");
-      typing.append(live.presenceReady ? "暂无其他人正在回复" : "正在回复状态尚未同步");
-    }
-    bar.append(typing);
-    const retry = button(live.challenge ? "已完成验证，重试" : live.error ? "重试实时更新" : "更新回复", "refresh-posts", { className: "text-button", symbol: "refresh" });
-    retry.disabled = seconds > 0 || live.busy || live.phase === "connecting";
-    const requests = button("请求记录", "menu", { value: "requests", className: "text-button" });
-    requests.setAttribute("aria-expanded", "false");
-    if (live.challenge) bar.append(anchor("前往原站验证", challengeTargetPath(), "text-button", "out"));
-    bar.append(retry);
-    if (live.presenceError && !live.presenceUnavailable) {
-      const presenceRetry = button("重试正在回复状态", "refresh-presence", { className: "text-button", symbol: "refresh" });
-      presenceRetry.disabled = seconds > 0 || live.busy || live.phase === "connecting" || !!live.error;
-      bar.append(presenceRetry);
-    }
-    bar.append(requests);
   }
 
   function canReply(detail) {
@@ -1390,13 +1366,11 @@
     if (floor > 0 && (!post || globalThis.LDDiscussion.postState(post) !== "available")) return;
     if (forum.requestQueue.cooldown()) {
       const error = forum.requestQueue.busyError();
-      detail.live?.pause(error);
       notify(error.message);
       return;
     }
     if (forum.requestQueue?.activeChallenge?.()) {
       const error = forum.requestQueue.challengeError();
-      detail.live?.pause(error);
       renderChallengeBanner();
       notify(error.message);
       return;
@@ -1414,13 +1388,11 @@
     } catch (error) {
       if (error.challenge) {
         forum.requestQueue?.noteChallenge?.({ source: error.requestSource === "composer" ? "composer" : "draft", status: error.status });
-        if (state.detail === detail) detail.live?.pause(forum.requestQueue?.challengeError?.() || error);
         renderChallengeBanner();
       } else if (error.status === 429 || [502, 503, 504].includes(error.status) && (error.retryAfter != null || error.retryAt != null)) {
         const delay = Number.isFinite(error.retryAt) ? Math.max(0, error.retryAt - Date.now())
           : Number.isFinite(error.retryAfter) ? Math.max(0, error.retryAfter) : 5000;
         forum.requestQueue.defer(delay, { source: error.requestSource === "composer" ? "composer" : "draft", status: error.status });
-        if (state.detail === detail) detail.live?.pause(forum.requestQueue.busyError());
         scheduleRecovery();
       }
       if (error.name !== "AbortError" && state.detail === detail && state.onScreen) notify(error.message);
@@ -1455,9 +1427,8 @@
       onChange: () => { if (state.detail && state.onScreen) refreshReadingView(); },
       onError: error => {
         if (error?.challenge || forum.requestQueue?.activeChallenge?.()) {
-          state.detail?.live?.pause(forum.requestQueue?.challengeError?.() || error);
           renderChallengeBanner();
-        } else if (forum.requestQueue.cooldown()) state.detail?.live?.pause(error);
+        }
         notify(error.message);
         scheduleRecovery();
       }
@@ -1502,7 +1473,6 @@
     const content = $("#reading");
     toolbar.replaceChildren();
     content.replaceChildren();
-    renderLiveStatus();
     updateSteps();
     if (!state.selected) {
       content.append(add(element("div", "reading-empty"), icon("list"), element("p", "", "从左侧选择一篇话题")));
@@ -1532,7 +1502,8 @@
     readingBookmark.disabled = !!detail.bookmarkBusy;
     readingBookmark.setAttribute("aria-pressed", String(!!bookmark));
     const level = levels.get(data.details?.notification_level) || "常规";
-    toolbar.prepend(readingBookmark, button(level, "menu", { className: "level-button menu-toggle", symbol: "bell", value: "notification" }),
+    const refreshTopic = button("刷新话题", "refresh-topic", { className: "quiet-icon", symbol: "refresh", iconOnly: true });
+    toolbar.prepend(refreshTopic, readingBookmark, button(level, "menu", { className: "level-button menu-toggle", symbol: "bell", value: "notification" }),
       replyButton(detail, null, "回复主题"));
 
     const op = [...posts.values()].find(post => post.post_number === 1);
@@ -1581,7 +1552,7 @@
   function maybeLoadSortedPage() {
     const detail = state.detail;
     if (!detail?.sortLoadPending || detail.sort !== "newest" || !state.onScreen ||
-        detail.moreBusy || detail.live?.busy || detail.moreError || detail.retryAt > Date.now() || detail.controller.signal.aborted) return;
+        detail.moreBusy || detail.moreError || detail.retryAt > Date.now() || detail.controller.signal.aborted) return;
     detail.sortLoadPending = false;
     if (!pendingPostIds(detail).length) return;
     void loadReplies({ preservePosition: true }).catch(() => {});
@@ -1735,9 +1706,9 @@
   }
 
   function pendingPostIds(detail) {
-    const pending = detail.stream.filter(id => !detail.attempted.has(id) && !detail.live?.hasPending(id));
+    const pending = detail.stream.filter(id => !detail.attempted.has(id));
     // The topic JSON stream is chronological. Reverse a copy, never its source:
-    // live reconciliation and a later oldest order still use the original stream.
+    // a later oldest order still uses the original stream.
     return detail.sort === "newest" ? pending.reverse() : pending;
   }
 
@@ -1748,7 +1719,7 @@
     replyPager = new globalThis.LDScroll.Pager({
       viewport: $("#read-scroll"),
       autoLoadLimit: 1,
-      canLoad: () => state.onScreen && state.detail === detail && !detail.moreBusy && !detail.live?.busy && !detail.moreError && pendingPostIds(detail).length > 0,
+      canLoad: () => state.onScreen && state.detail === detail && !detail.moreBusy && !detail.moreError && pendingPostIds(detail).length > 0,
       getKey: () => `${detail.data.id}:${detail.sort}:${pendingPostIds(detail)[0]}`,
       getSentinel: () => $("#reply-section .reply-footer"),
       load: () => loadReplies({ background: true }),
@@ -1763,7 +1734,7 @@
 
   async function loadReplies({ background = false, preservePosition = false } = {}) {
     const detail = state.detail;
-    if (!detail || detail.moreBusy || detail.live?.busy || detail.retryAt > Date.now()) return;
+    if (!detail || detail.moreBusy || detail.retryAt > Date.now()) return;
     const sortGeneration = detail.sortGeneration || 0;
     const previousCount = detail.posts.size;
     const ids = pendingPostIds(detail).slice(0, Math.min(detail.data.chunk_size || 20, 30));
@@ -1783,10 +1754,8 @@
       if (detail.controller.signal.aborted || state.detail !== detail) return;
       for (const id of ids) detail.attempted.add(id);
       for (const post of posts) {
-        if (!detail.live?.tombstones.has(post.id)) {
-          detail.posts.set(post.id, post);
-          updated = true;
-        }
+        detail.posts.set(post.id, post);
+        updated = true;
       }
       state.challengeCleared = false;
       renderChallengeBanner();
@@ -1812,7 +1781,6 @@
           replyPager?.check();
         }
         maybeLoadSortedPage();
-        detail.live?.kick();
       }
     }
   }
@@ -2215,14 +2183,9 @@
       case "more-topics": clearChallengeBeforeRetry(); listPager?.resume(); loadList(true).catch(() => {}); break;
       case "retry-topic": clearChallengeBeforeRetry(); selectTopic(state.selected); break;
       case "reply": void replyTo(Number(value)); break;
-      case "refresh-presence":
+      case "refresh-topic":
         clearChallengeBeforeRetry();
-        state.detail?.live?.refreshPresence();
-        break;
-      case "refresh-posts":
-        clearChallengeBeforeRetry();
-        if (state.detail?.live) state.detail.live.refresh();
-        else if (state.detail) startTopicLive(state.detail);
+        if (state.selected) selectTopic(state.selected, true, null, { force: true });
         break;
       case "more-posts": clearChallengeBeforeRetry(); replyPager?.resume(); loadReplies().catch(() => {}); break;
       case "bookmark": changeBookmark(); break;
@@ -2327,7 +2290,6 @@
       renderFilters();
       renderList();
       if (state.detail) {
-        if (state.detail.live) state.detail.live.currentUserId = state.user?.id;
         refreshReadingView();
       }
     };
@@ -2519,7 +2481,7 @@
       const route = navigation.feedRoute("/", location.search);
       Object.assign(state, { view: route.view, initialFeedPath: route.path, category: null, tag: null, query: "" });
       renderFilters();
-      loadList().catch(() => {});
+      loadList(false, false, { usePreloaded: true }).catch(() => {});
     }
     listPager?.reset();
     replyPager?.check();
@@ -2598,12 +2560,11 @@
     if (navigation.readerRoute(location.pathname)) showReader();
     window.addEventListener("pagehide", () => hideReader(false, true));
     window.addEventListener("pageshow", syncNativeLayout);
-    document.addEventListener("visibilitychange", () => state.detail?.live?.visibilityChanged());
     window.addEventListener("storage", event => {
       if (event.key !== "linux-do-reader-challenge" && event.key !== null) return;
       const active = forum.requestQueue?.activeChallenge?.();
       if (!active && (state.listChallenge || state.topicChallenge || state.detail?.moreChallenge ||
-          state.detail?.liveStatus?.challenge || event.oldValue)) {
+          event.oldValue)) {
         state.challengeCleared = true;
       } else if (active) {
         state.challengeCleared = false;

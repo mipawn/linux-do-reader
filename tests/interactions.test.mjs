@@ -77,15 +77,15 @@ const boost = (id, userId = 9, extra = {}) => ({ id, cooked: "<p>前排</p>", us
 const enabled = "heart|+1|laughing|open_mouth|clap|confetti_ball|hugs|distorted_face|tieba_087|bili_057";
 function fixture({ posts = [post(1), post(2)], user = { id: 7 }, settings = {}, data = {}, change, confirm = true, savedSort } = {}) {
   const root = new Node("root"); root._connected = true;
-  const shell = new Node("div", "shell"), toolbar = new Node(), actions = new Node(), reading = new Node(), status = new Node(), scroll = new Node();
-  actions.id = "reading-actions"; reading.id = "reading"; status.id = "live-status"; status.hidden = true; scroll.id = "read-scroll";
-  toolbar.append(actions); scroll.append(reading); shell.append(toolbar, status, scroll); root.append(shell);
+  const shell = new Node("div", "shell"), toolbar = new Node(), actions = new Node(), reading = new Node(), scroll = new Node();
+  actions.id = "reading-actions"; reading.id = "reading"; scroll.id = "read-scroll";
+  toolbar.append(actions); scroll.append(reading); shell.append(toolbar, scroll); root.append(shell);
   const menu = new Node(); menu.id = "menu"; menu.hidden = true; root.append(menu);
   const topic = { id: 123, title: "Title", slug: "topic", posts_count: posts.length, chunk_size: 20,
     tags: [], details: { can_create_post: true, notification_level: 1 }, ...data };
   const detail = { data: topic, posts: new Map(posts.map(value => [value.id, value])), stream: posts.map(value => value.id),
     attempted: new Set(posts.map(value => value.id)), collapsed: new Set(), sort: "oldest", controller: new AbortController(), retryAt: 0 };
-  const calls = { changes: [], requests: [], notifications: [], pauses: [], confirms: [] };
+  const calls = { changes: [], requests: [], notifications: [], confirms: [] };
   const forum = {
     safeURL(value) { return typeof value === "string" && value ? new URL(value, "https://linux.do") : null; },
     dateLabel: value => value || "", topicPath: (topic, floor) => `/t/topic/${topic.id}${floor ? `/${floor}` : ""}`,
@@ -112,7 +112,7 @@ function fixture({ posts = [post(1), post(2)], user = { id: 7 }, settings = {}, 
   const script = source("reader.js").replace("  const requestedAtStart = requestedURL();", `
     root = __root; host = __root; topicRequest = __detail.controller;
     state.onScreen = true; state.selected = __detail.data; state.detail = __detail; state.user = __user;
-    state.rows = [__detail.data]; state.nativeContext = { presenceEnabled: false };
+    state.rows = [__detail.data];
     updateSteps = renderList = renderFilters = closeSidebar = sizeReader = resetReplyPager = scheduleRecovery = () => {};
     notify = message => __calls.notifications.push(message);
     globalThis.readerTest = { state, renderReading, clicked, keydown, openMenu, closeMenu, populateMenu, canBoost,
@@ -122,7 +122,6 @@ function fixture({ posts = [post(1), post(2)], user = { id: 7 }, settings = {}, 
   `);
   vm.runInContext(script, context);
   const api = context.readerTest;
-  detail.live = { pause: error => calls.pauses.push(error.message) };
   return { api, calls, detail, root, menu, render: () => api.renderReading(),
     card: floor => root.querySelector(`[data-post-number="${floor}"]`),
     click: target => api.clicked({ target, preventDefault() {} }),
@@ -302,7 +301,7 @@ test("failed boost preserves others and can_boost, pauses once, and revalidates 
   f.click(f.card(1).querySelector('[data-action="boost-compose"]')); const editor = f.menu.querySelector("#boost-editor");
   editor.append("一".repeat(17)); await f.api.submitBoost(1); assert.equal(f.calls.changes.length, 0);
   editor.textContent = ":bili_057:".repeat(5); await f.api.submitBoost(1);
-  assert.equal(f.calls.changes.length, 1); assert.equal(f.calls.pauses.length, 1);
+  assert.equal(f.calls.changes.length, 1); assert.match(f.calls.notifications.at(-1), /限流/);
   assert.deepEqual(f.detail.posts.get(101).boosts.map(item => item.id), [1]); assert.equal(f.detail.posts.get(101).can_boost, true);
   assert.equal(f.menu.querySelector('[data-action="boost-submit"]').disabled, false);
   assert.equal(f.menu.querySelector('[data-action="boost-emoji"]').disabled, true);

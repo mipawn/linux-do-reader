@@ -6,18 +6,13 @@
 
   const requestType = "linux-do-reader:native-request";
   const responseType = "linux-do-reader:native-response";
-  const eventType = "linux-do-reader:native-event";
-  const watches = new Map();
   let eventService, routerService, routeEpoch = 0;
   let replySession, saveGuard, openingToken;
   const pendingReplies = new Map();
-  const savedPosts = new Map();
   const home = () => location.pathname === "/";
   const positive = value => Number.isSafeInteger(value) && value > 0;
-  const cursor = value => Number.isSafeInteger(value) && value >= -1;
   const token = value => typeof value === "string" && value.length > 0 && value.length <= 160 && !/[\u0000-\u001f\u007f]/.test(value);
   const identifier = value => token(value) || positive(value);
-  const watchKey = (clientId, watchId) => `${clientId}\u0000${watchId}`;
 
   class NativeError extends Error {
     constructor(code, message) { super(message); this.code = code; }
@@ -62,25 +57,9 @@
 
   const userFields = ["id", "username", "name", "display_username", "avatar_template", "admin", "moderator", "staff", "whisperer", "trust_level"];
   const publicUser = value => pick(value, userFields);
-  const users = values => Array.isArray(values) ? values.slice(0, 1000).map(publicUser).filter(user => positive(user.id)) : [];
 
   function post(message) {
     try { window.postMessage(message, origin); } catch { /* A page can disappear during delivery. */ }
-  }
-
-  function stream(watch, kind, data, messageId) {
-    if (!home()) { cleanup(); return; }
-    if (watches.get(watchKey(watch.clientId, watch.watchId)) !== watch) return;
-    post({ type: eventType, clientId: watch.clientId, watchId: watch.watchId, kind, data, messageId });
-  }
-
-  function release(watch) {
-    watches.delete(watchKey(watch.clientId, watch.watchId));
-    for (const { channel, callback } of watch.subscriptions) {
-      // The callback argument is essential: a channel-only unsubscribe would
-      // remove the site's own topic/composer/presence subscriptions as well.
-      try { watch.bus.unsubscribe(channel, callback); } catch { /* Never alter the singleton to recover. */ }
-    }
   }
 
   function restoreSaveGuard() {
@@ -137,7 +116,6 @@
   }
 
   function dispose(clientId) {
-    for (const value of [...watches.values()]) if (value.clientId === clientId) release(value);
     cancelReply(clientId);
     return { disposed: true };
   }
@@ -145,29 +123,11 @@
   function cleanup() {
     routeEpoch++;
     for (const token of pendingReplies.values()) token.cancelled = true;
-    for (const watch of [...watches.values()]) release(watch);
     restoreSaveGuard();
     replySession = null;
-    savedPosts.clear();
   }
 
   function onRouteChanged() { if (!home()) cleanup(); }
-
-  function reportSaved(id, topicId, type) {
-    if (!positive(id) || !positive(topicId) || !home()) return;
-    if (type === "created") {
-      const key = `${topicId}:${id}`;
-      if (savedPosts.has(key)) return;
-      savedPosts.set(key, true);
-      if (savedPosts.size > 200) savedPosts.delete(savedPosts.keys().next().value);
-    }
-    const data = { id, topic_id: topicId, type, postId: id, topicId };
-    for (const watch of watches.values()) if (watch.topicId === topicId) stream(watch, "saved", data, undefined);
-  }
-
-  function onPostCreated(createdPost) {
-    reportSaved(get(createdPost, "id"), get(createdPost, "topic_id") || get(createdPost, "topic.id"), "created");
-  }
 
   function onComposerWillOpen() {
     // UI hooks may arrive after our open() promise. The same native model is
@@ -177,21 +137,13 @@
     replySession = null;
   }
 
-  function onComposerEdited() {
-    if (replySession?.epoch === routeEpoch && saveGuard?.active && saveGuard.composer.model === saveGuard.model) reportSaved(replySession.postId, replySession.topicId, "revised");
-  }
-
   function attachEvents(container) {
     const service = lookup(container, "service:app-events");
     if (service && service !== eventService && typeof service.on === "function" && typeof service.off === "function") {
       detachEvents();
       eventService = service;
       service.on("page:changed", onRouteChanged);
-      service.on("post:created", onPostCreated);
       service.on("composer:will-open", onComposerWillOpen);
-      service.on("composer:edited-post", onComposerEdited);
-      // composer:saved is intentionally not subscribed: it also fires for
-      // action=enqueued, which is NOT a publicly created reply.
     }
     const router = lookup(container, "service:router");
     if (router && router !== routerService && typeof router.on === "function" && typeof router.off === "function") {
@@ -204,9 +156,7 @@
   function detachEvents() {
     if (eventService) {
       eventService.off("page:changed", onRouteChanged);
-      eventService.off("post:created", onPostCreated);
       eventService.off("composer:will-open", onComposerWillOpen);
-      eventService.off("composer:edited-post", onComposerEdited);
       eventService = null;
     }
     routerService?.off("routeDidChange", onRouteChanged);
@@ -218,7 +168,9 @@
     try {
       const value = store?.get?.(key);
       if (value !== undefined && value !== null) return value;
-      const data = JSON.parse(document.getElementById("data-preloaded")?.textContent || "{}");
+      const el = document.getElementById("data-preloaded");
+      const raw = el?.textContent?.trim() ? el.textContent : (el?.dataset?.preloaded || el?.getAttribute?.("data-preloaded") || "{}");
+      const data = JSON.parse(raw);
       return typeof data[key] === "string" ? JSON.parse(data[key]) : data[key];
     } catch { return null; }
   }
@@ -232,7 +184,6 @@
     if (container) attachEvents(container);
     const currentUser = lookup(container, "service:current-user") || preload("currentUser");
     const site = lookup(container, "service:site") || preload("site") || {};
-    const settings = readSettings(container);
     const categories = get(site, "categories") || [];
     const tags = get(site, "top_tags") || get(site, "tags") || [];
     return {
@@ -242,84 +193,8 @@
           ? (get(currentUser, "visibleGroups") || get(currentUser, "groups")).slice(0, 1000).map(group => pick(group, ["id", "name"])) : []
       } : null,
       categories: Array.isArray(categories) ? categories.slice(0, 1000).map(category => pick(category, ["id", "name", "slug", "color", "text_color", "parent_category_id", "position", "description_text"])) : [],
-      tags: Array.isArray(tags) ? tags.slice(0, 1000).map(tag => typeof tag === "string" ? { name: tag.slice(0, 256) } : pick(tag, ["id", "name", "slug", "count", "topic_count"])) : [],
-      presenceEnabled: typeof settings.presence_enabled === "boolean" ? settings.presence_enabled : null
+      tags: Array.isArray(tags) ? tags.slice(0, 1000).map(tag => typeof tag === "string" ? { name: tag.slice(0, 256) } : pick(tag, ["id", "name", "slug", "count", "topic_count"])) : []
     };
-  }
-
-  function sharedCursor(bus, channel, requested) {
-    // message-bus-client serializes data[channel] = callback.last_id in callback
-    // order, so the LAST callback wins. Preserve exactly that existing cursor.
-    // A lower cursor can replay old deltas into native presence and provoke its
-    // unbounded /presence/get retry; a higher one can skip native consumers.
-    const existing = bus.callbacks.filter(callback => callback.channel === channel).at(-1);
-    if (existing) {
-      if (!cursor(existing.last_id)) throw new NativeError("MESSAGE_BUS_UNSUPPORTED", "原站实时连接版本不兼容，请使用原版页面。");
-      return { lastId: existing.last_id, needsSnapshot: !cursor(requested) || existing.last_id === -1 || existing.last_id > requested };
-    }
-    return { lastId: cursor(requested) ? requested : -1, needsSnapshot: !cursor(requested) || requested === -1 };
-  }
-
-  function watch(clientId, payload) {
-    if (!identifier(payload?.watchId) || !positive(payload?.topicId)) throw new NativeError("INVALID_WATCH", "阅读话题的实时订阅参数无效。");
-    const key = watchKey(clientId, payload.watchId);
-    const old = watches.get(key);
-    if (old?.topicId === payload.topicId) return old.result;
-    if (old) release(old);
-    if (watches.size >= 16) throw new NativeError("TOO_MANY_WATCHES", "阅读器实时订阅过多，请关闭其它阅读区后重试。");
-    const container = owner();
-    const bus = lookup(container, "service:message-bus") || window.MessageBus;
-    // Refuse an unknown client implementation instead of changing existing
-    // subscriptions blindly. We neither create a client nor start its poller.
-    if (!bus || typeof bus.subscribe !== "function" || typeof bus.unsubscribe !== "function" || !Array.isArray(bus.callbacks)) {
-      throw new NativeError("MESSAGE_BUS_UNAVAILABLE", "原站实时连接尚未就绪，可手动更新或使用原版页面。");
-    }
-    attachEvents(container);
-    const settings = readSettings(container);
-    if (typeof settings.presence_enabled !== "boolean") throw new NativeError("NATIVE_NOT_READY", "原站尚未完成初始化，请稍后手动更新或使用原版页面。");
-    const value = { clientId, watchId: payload.watchId, topicId: payload.topicId, bus, subscriptions: [] };
-    const topicChannel = `/topic/${value.topicId}`;
-    const topicCursor = sharedCursor(bus, topicChannel, payload.topicLastId);
-    const topicCallback = (data, _globalId, messageId) => {
-      const safe = pick(data, ["id", "post_number", "updated_at", "user_id", "last_editor_id", "type", "version", "username", "posts_count", "highest_post_number", "last_posted_at", "notification_level"]);
-      stream(value, "topic", safe, cursor(messageId) ? messageId : undefined);
-    };
-    let presenceChannel, presenceCursor;
-    const presenceEnabled = settings?.presence_enabled === true;
-    if (presenceEnabled) {
-      presenceChannel = `/presence/discourse-presence/reply/${value.topicId}`;
-      presenceCursor = sharedCursor(bus, presenceChannel, payload.presenceLastId);
-    }
-    value.result = { watchId: value.watchId, topicId: value.topicId, needsTopicSnapshot: topicCursor.needsSnapshot, presenceEnabled };
-    watches.set(key, value);
-    try {
-      value.subscriptions.push({ channel: topicChannel, callback: topicCallback });
-      bus.subscribe(topicChannel, topicCallback, topicCursor.lastId);
-      if (presenceEnabled) {
-        const callback = (data, _globalId, messageId) => {
-          const safe = {};
-          if (Array.isArray(data?.entering_users)) safe.entering_users = users(data.entering_users);
-          if (Array.isArray(data?.leaving_user_ids)) safe.leaving_user_ids = data.leaving_user_ids.filter(positive).slice(0, 1000);
-          if (Number.isSafeInteger(data?.count_delta)) safe.count_delta = data.count_delta;
-          stream(value, "presence", safe, cursor(messageId) ? messageId : undefined);
-        };
-        value.subscriptions.push({ channel: presenceChannel, callback });
-        bus.subscribe(presenceChannel, callback, presenceCursor.lastId);
-      }
-    } catch (error) { release(value); throw error; }
-    return value.result;
-  }
-
-  function unwatch(clientId, payload) {
-    if (!identifier(payload?.watchId)) return { released: false };
-    const value = watches.get(watchKey(clientId, payload.watchId));
-    if (!value) {
-      if (positive(payload.topicId)) cancelReply(clientId, payload.topicId);
-      return { released: false };
-    }
-    release(value);
-    cancelReply(clientId, value.topicId);
-    return { released: true };
   }
 
   async function reply(clientId, payload, requestToken) {
@@ -452,16 +327,20 @@
     if (event.source !== window || event.origin !== origin) return;
     const data = event.data;
     if (!data || data.type !== requestType || !token(data.clientId)) return;
-    if (data.action !== "unwatch" && data.action !== "dispose" && !identifier(data.requestId)) return;
+    if (data.action !== "cancel-reply" && data.action !== "dispose" && !identifier(data.requestId)) return;
     let result, replyPhase;
     try {
       // Cleanup actions remain valid after navigation; every other action is
       // strictly the exact homepage, including /topic, /t and /latest exclusions.
-      if (data.action !== "unwatch" && data.action !== "dispose" && !home()) { cleanup(); throw new NativeError("NOT_HOMEPAGE", "阅读器仅限 Linux.do 首页，其它页面保留原版。"); }
+      if (data.action !== "cancel-reply" && data.action !== "dispose" && !home()) { cleanup(); throw new NativeError("NOT_HOMEPAGE", "阅读器仅限 Linux.do 首页，其它页面保留原版。"); }
       switch (data.action) {
         case "context": result = context(); break;
-        case "watch": result = watch(data.clientId, data.payload); break;
-        case "unwatch": result = unwatch(data.clientId, data.payload); break;
+        case "cancel-reply": {
+          const topicId = positive(data.payload?.topicId) ? data.payload.topicId : undefined;
+          if (topicId !== undefined) cancelReply(data.clientId, topicId);
+          result = { cancelled: topicId !== undefined };
+          break;
+        }
         case "dispose": result = dispose(data.clientId); break;
         case "reply": {
           if (openingToken && (!openingToken.cancelled || openingToken.phase === "composer")) throw new NativeError("COMPOSER_BUSY", "正在打开原版编辑器，请稍候再操作。");

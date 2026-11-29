@@ -78,34 +78,25 @@ class Node {
 const post = (floor, extra = {}) => ({ id: 100 + floor, topic_id: 123, post_number: floor, username: `user${floor}`,
   cooked: `<p>body${floor}</p>`, created_at: "2026-11-18T01:00:00Z", ...extra });
 function fixture({ posts = [post(1), post(2)], user = { id: 7 }, data: changes = {}, reply, nativeContext,
-  url = "https://linux.do/", livePending = new Set(), page, topicResponse, records = [], preloaded, changeResponse } = {}) {
+  url = "https://linux.do/", page, topicResponse, records = [], preloaded, changeResponse } = {}) {
   const root = new Node("root"); root._connected = true;
-  const shell = new Node("div", "shell"), toolbar = new Node(), actions = new Node(), reading = new Node(), status = new Node(), scroll = new Node(), challengeBanner = new Node("div", "challenge-banner");
-  actions.id = "reading-actions"; reading.id = "reading"; status.id = "live-status"; status.hidden = true; scroll.id = "read-scroll";
+  const shell = new Node("div", "shell"), toolbar = new Node(), actions = new Node(), reading = new Node(), scroll = new Node(), challengeBanner = new Node("div", "challenge-banner");
+  actions.id = "reading-actions"; reading.id = "reading"; scroll.id = "read-scroll";
   challengeBanner.id = "challenge-banner"; challengeBanner.hidden = true;
-  toolbar.append(actions); scroll.append(reading); shell.append(challengeBanner, toolbar, status, scroll); root.append(shell);
+  toolbar.append(actions); scroll.append(reading); shell.append(challengeBanner, toolbar, scroll); root.append(shell);
   const menu = new Node(); menu.id = "menu"; root.append(menu);
-  const data = { id: 123, title: "Title", slug: "topic", posts_count: posts.length, message_bus_last_id: 10, chunk_size: 20,
+  const data = { id: 123, title: "Title", slug: "topic", posts_count: posts.length, chunk_size: 20,
     draft_key: "topic_123", draft_sequence: 4, tags: [], details: { can_create_post: true, notification_level: 1 }, ...changes };
   const detail = { data, posts: new Map(posts.map(value => [value.id, value])), stream: posts.map(value => value.id),
     attempted: new Set(posts.map(value => value.id)), collapsed: new Set(), sort: "oldest", controller: new AbortController(), retryAt: 0 };
-  const calls = { reply: [], requests: [], pages: [], cooked: [], context: 0, notifications: [], sessions: [], stopped: 0, refreshed: 0, kicked: 0, paused: [], deferred: [], deferredInfo: [], notedChallenges: [], clearedChallenges: 0, changes: [] };
+  const calls = { reply: [], cancelledReplies: [], requests: [], pages: [], cooked: [], context: 0, notifications: [], deferred: [], deferredInfo: [], notedChallenges: [], clearedChallenges: 0, changes: [] };
   let cooling = 0, challengeState = null;
   const bridge = {
     async reply(...args) { calls.reply.push(plain(args)); return reply ? reply(...args) : { opened: true }; },
-    async context() { calls.context++; return nativeContext ?? { user, categories: [], tags: [], presenceEnabled: true }; },
+    async context() { calls.context++; return nativeContext ?? { user, categories: [], tags: [] }; },
+    cancelReply(topicId) { calls.cancelledReplies.push(topicId); },
     close() {}
   };
-  class LiveSession {
-    constructor(options) { calls.sessions.push(options); this.options = options; this.tombstones = new Set(); }
-    async start() { this.options.onStatus({ phase: "active", count: 0, users: [] }); }
-    hasPending(id) { return livePending.has(id); }
-    stop() { calls.stopped++; }
-    refresh() { calls.refreshed++; }
-    refreshPresence() { calls.presenceRefreshed = (calls.presenceRefreshed || 0) + 1; }
-    kick() { calls.kicked++; }
-    pause(error) { calls.paused.push(error); this.options.onStatus({ phase: "paused", error: error.message, retryAt: error.retryAt, count: 0, users: [] }); }
-  }
   const forum = {
     safeURL(value) { if (typeof value !== "string" || !value) return null; return new URL(value, "https://linux.do"); },
     dateLabel: value => value || "", topicPath: (topic, floor) => `/t/topic/${topic.id}${floor ? `/${floor}` : ""}`,
@@ -132,7 +123,7 @@ function fixture({ posts = [post(1), post(2)], user = { id: 7 }, data: changes =
     getElementById: id => id === "data-preloaded" ? preloadedNode : null };
   const window = { location, addEventListener() {}, removeEventListener() {} };
   const context = vm.createContext({ URL, URLSearchParams, Intl, AbortController, DOMException, setTimeout, clearTimeout, Node, Element: Node,
-    document, window, location, innerWidth: 1440, innerHeight: 900, performance: { now: () => 0 }, LDForum: forum, LDLive: { TopicSession: LiveSession },
+    document, window, location, innerWidth: 1440, innerHeight: 900, performance: { now: () => 0 }, LDForum: forum,
     __root: root, __detail: detail, __bridge: bridge, __calls: calls, __user: user });
   vm.runInContext(source("navigation.js"), context);
   vm.runInContext(source("discussions.js"), context);
@@ -140,21 +131,21 @@ function fixture({ posts = [post(1), post(2)], user = { id: 7 }, data: changes =
   const script = source("reader.js").replace("  const requestedAtStart = requestedURL();", `
     root = __root; host = __root; nativeClient = __bridge; topicRequest = __detail.controller;
     state.onScreen = true; state.selected = __detail.data; state.detail = __detail; state.user = __user;
-    state.rows = [__detail.data]; state.nativeContext = { presenceEnabled: false };
+    state.rows = [__detail.data];
     updateSteps = renderList = renderFilters = closeMenu = closeSidebar = sizeReader = resetReplyPager = scheduleRecovery = () => {};
     notify = message => __calls.notifications.push(message);
-    globalThis.readerTest = { state, renderReading, renderReplies, renderReplyFooter, replyTo, clicked, startTopicLive,
+    globalThis.readerTest = { state, renderReading, renderReplies, renderReplyFooter, replyTo, clicked,
       pendingPostIds, loadReplies, changeReplySort, maybeLoadSortedPage, loadContext, clearTopic, selectTopic, canReply, populateMenu,
       openMenu, toggleReaction, submitBoost, deleteBoost, postByFloor, boostStats, renderChallengeBanner, challengeTargetPath, retryAfterChallenge };
     const requestedAtStart = false;
   `);
   vm.runInContext(script, context);
   const api = context.readerTest;
-  return { api, calls, detail, root, scroll, status, actions, location, document,
+  return { api, calls, detail, root, scroll, actions, location, document,
     cooldown: delay => { cooling = delay; },
     challenge: info => { challengeState = info; },
     render: () => api.renderReading(),
-    controls: () => root.querySelectorAll('[data-action="reply"]'), live: () => api.startTopicLive(api.state.detail) };
+    controls: () => root.querySelectorAll('[data-action="reply"]') };
 }
 
 test("actual reader render wires topic and available floor replies without leaking cooked data into the bridge", async () => {
@@ -216,16 +207,16 @@ test("non-home or hidden reader handlers cannot open a native reply", async () =
 });
 
 test("known shared cooldown stops explicit Draft/composer work before sending any bridge action", async () => {
-  const f = fixture(); f.live(); f.render(); f.cooldown(7000);
+  const f = fixture(); f.render(); f.cooldown(7000);
   await f.api.replyTo(0);
-  assert.equal(f.calls.reply.length, 0); assert.equal(f.calls.paused.length, 1); assert.match(f.calls.notifications[0], /限流/);
+  assert.equal(f.calls.reply.length, 0); assert.match(f.calls.notifications[0], /限流/);
 });
 
 test("native rate-limit deadlines and draft/editor sources merge into the shared queue without replaying", async () => {
   for (const requestSource of ["draft", "composer", undefined]) {
-    const f = fixture({ reply: () => { throw Object.assign(new Error("native rate limit"), { status: 429, retryAfter: 7000, requestSource }); } }); f.live(); f.render();
+    const f = fixture({ reply: () => { throw Object.assign(new Error("native rate limit"), { status: 429, retryAfter: 7000, requestSource }); } }); f.render();
     await f.api.replyTo(0);
-    assert.deepEqual(f.calls.deferred, [7000]); assert.equal(f.calls.paused.length, 1); assert.equal(f.calls.reply.length, 1);
+    assert.deepEqual(f.calls.deferred, [7000]); assert.equal(f.calls.reply.length, 1);
     assert.deepEqual(f.calls.deferredInfo, [{ source: requestSource === "composer" ? "composer" : "draft", status: 429 }]);
     await f.api.replyTo(0); assert.equal(f.calls.reply.length, 1);
   }
@@ -234,97 +225,20 @@ test("native rate-limit deadlines and draft/editor sources merge into the shared
 test("native Draft server-wait failures honor the absolute deadline before the fallback duration", async () => {
   for (const status of [502, 503, 504]) {
     const f = fixture({ reply: () => { throw Object.assign(new Error("native temporarily unavailable"), { status, retryAt: Date.now() + 7000, retryAfter: 2000 }); } });
-    f.live(); f.render();
+    f.render();
     await f.api.replyTo(0);
     assert.equal(f.calls.deferred.length, 1);
     assert.ok(f.calls.deferred[0] > 6000 && f.calls.deferred[0] <= 7000);
-    assert.equal(f.calls.paused.length, 1); assert.equal(f.calls.reply.length, 1);
+    assert.equal(f.calls.reply.length, 1);
     assert.equal(f.calls.requests.length, 0);
   }
 });
 
-test("native metadata is reused without network and rerender works before a live session exists", async () => {
-  const f = fixture({ user: undefined, nativeContext: { user: { id: 7, username: "self" }, categories: [], tags: [], presenceEnabled: true } }); f.render();
+test("native metadata is reused without network", async () => {
+  const f = fixture({ user: undefined, nativeContext: { user: { id: 7, username: "self" }, categories: [], tags: [] } }); f.render();
   await f.api.loadContext();
   assert.equal(f.api.state.user.id, 7); assert.equal(f.calls.context, 1); assert.equal(f.calls.requests.length, 0);
   assert.ok(f.controls().every(control => !control.disabled));
-});
-
-test("selected topic installs one live session whose visibility guard and presence use fresh native watch authority", async () => {
-  const f = fixture(); f.live();
-  assert.equal(f.calls.sessions.length, 1); const options = f.calls.sessions[0];
-  assert.equal(options.presenceEnabled, true, "old context false must not override a newer watch acknowledgement");
-  assert.equal(options.isVisible(), true); f.document.hidden = true; assert.equal(options.isVisible(), false);
-  f.document.hidden = false; f.location.pathname = "/t/topic/123"; assert.equal(options.isVisible(), false);
-});
-
-test("native presence status and manual update are wired to the actual reading pane controls", async () => {
-  const f = fixture(); f.render(); f.live();
-  f.calls.sessions[0].onStatus({ phase: "active", users: [{ id: 8, username: "other" }], count: 1, presenceReady: true });
-  assert.equal(f.status.hidden, false); assert.match(f.status.textContent, /other.*正在回复/);
-  const refresh = f.root.querySelector('[data-action="refresh-posts"]');
-  f.api.clicked({ target: refresh }); assert.equal(f.calls.refreshed, 1);
-  f.calls.sessions[0].onStatus({ phase: "active", presenceUnavailable: true, users: [], count: 0 });
-  assert.match(f.status.textContent, /原站未提供正在回复状态/);
-  assert.equal(f.calls.requests.length, 0);
-  f.calls.sessions[0].onStatus({ phase: "paused", error: "网络已暂停", users: [], count: 0 });
-  assert.match(f.status.textContent, /网络已暂停/);
-});
-
-test("typing presence is visible without opening the composer and distinguishes unknown from nobody", () => {
-  const f = fixture(); f.render(); f.live();
-  const options = f.calls.sessions[0];
-  assert.match(f.status.textContent, /正在回复状态尚未同步/);
-  options.onStatus({ phase: "active", users: [], count: 0, presenceReady: true });
-  assert.match(f.status.textContent, /暂无其他人正在回复/);
-  options.onStatus({ phase: "active", users: [{ id: 8, username: "other", display_username: "佬友" }], count: 1, presenceReady: true });
-  const presence = f.root.querySelector('[aria-label="正在回复状态"]');
-  assert.match(presence.textContent, /佬友正在回复/);
-  assert.equal(f.calls.reply.length, 0);
-  assert.equal(f.calls.requests.length, 0);
-});
-
-test("presence failure stays in its own row and its retry never invokes a topic refresh", () => {
-  const f = fixture(); f.render(); f.live();
-  f.calls.sessions[0].onStatus({ phase: "active", presenceError: "正在回复状态暂未同步", users: [], count: 0, presenceReady: false });
-  assert.match(f.status.textContent, /新回复自动更新/);
-  assert.doesNotMatch(f.status.textContent, /实时更新已暂停|暂无其他人/);
-  const retry = f.root.querySelector('[data-action="refresh-presence"]');
-  assert.equal(retry.disabled, false);
-  f.api.clicked({ target: retry });
-  assert.equal(f.calls.presenceRefreshed, 1); assert.equal(f.calls.refreshed, 0); assert.equal(f.calls.requests.length, 0);
-  f.calls.sessions[0].onStatus({ phase: "active", presenceBusy: true, busy: true, presenceError: "旧错误", count: 1, users: [{ id: 8, username: "stale" }] });
-  assert.match(f.status.textContent, /正在同步正在回复状态/);
-  assert.doesNotMatch(f.status.textContent, /stale/);
-  assert.equal(f.root.querySelector('[data-action="refresh-presence"]').disabled, true);
-});
-
-test("unavailable presence has no retry, while a shared cooldown still disables recovery", () => {
-  const f = fixture(); f.render(); f.live(); const update = f.calls.sessions[0].onStatus;
-  update({ phase: "active", presenceUnavailable: true, presenceError: "无权限", count: 0 });
-  assert.equal(f.root.querySelector('[data-action="refresh-presence"]'), null);
-  update({ phase: "paused", error: "限流", retryAt: Date.now()+5000, presenceError: "暂未同步", count: 0 });
-  assert.equal(f.root.querySelector('[data-action="refresh-presence"]').disabled, true);
-});
-
-test("rate-limit status preserves the operation source during the countdown", () => {
-  const f = fixture(); f.render(); f.live();
-  f.calls.sessions[0].onStatus({ phase: "paused", error: "读取正在回复状态：原站限流", retryAt: Date.now() + 7000, users: [], count: 0 });
-  assert.match(f.status.textContent, /读取正在回复状态.*原站限流/);
-  assert.equal(f.root.querySelector('[data-action="refresh-posts"]').disabled, true);
-});
-
-test("cooldown text counts down from its deadline instead of retaining a stale one-second warning", () => {
-  const f = fixture(); f.render(); f.live();
-  const update = f.calls.sessions[0].onStatus;
-  update({ phase: "paused", error: "原站返回限流（话题详情，HTTP 429），已暂停请求，请 99 秒后重试。", retryAt: Date.now() + 2000 });
-  assert.doesNotMatch(f.status.textContent, /99 秒/);
-  assert.match(f.status.textContent, /话题详情.*[12] 秒后可重试/);
-  update({ phase: "paused", error: "原站暂时不可用（HTTP 503），请 1 秒后重试。", retryAt: Date.now() - 1000 });
-  assert.match(f.status.textContent, /HTTP 503.*等待已结束，可手动重试/);
-  assert.doesNotMatch(f.status.textContent, /1 秒后重试|限流/);
-  assert.equal(f.root.querySelector('[data-action="refresh-posts"]').disabled, false);
-  assert.equal(f.calls.requests.length, 0);
 });
 
 test("topic cooldown keeps its true classification and disables retry until the deadline", async () => {
@@ -340,14 +254,14 @@ test("topic cooldown keeps its true classification and disables retry until the 
 
 test("request records expose operation/time/result locally without causing another request", () => {
   const f = fixture({ records: [
-    { requestSource: "正在回复状态", method: "GET", background: true, startedAt: 0, completedAt: 10, status: 429 },
+    { requestSource: "话题详情", method: "GET", background: false, startedAt: 0, completedAt: 10, status: 429 },
     { requestSource: "回复分页", method: "GET", background: false, startedAt: 12, completedAt: null, status: null }
   ] });
-  f.render(); f.live();
-  assert.ok(f.root.querySelector('[data-action="menu"][data-value="requests"]'));
+  f.render();
+  assert.match(source("reader.js"), /\$\("#list-tools"\)\.append\(requestLog/);
   f.api.populateMenu("requests");
   const menu = f.root.querySelector("#menu");
-  assert.match(menu.textContent, /正在回复状态.*后台 GET.*结果码 429/);
+  assert.match(menu.textContent, /话题详情.*前台 GET.*结果码 429/);
   assert.match(menu.textContent, /回复分页.*前台 GET.*进行中/);
   assert.match(menu.textContent, /不能证明是哪次操作/);
   assert.equal(f.calls.requests.length, 0);
@@ -364,42 +278,32 @@ test("tree tools retain per-branch toggles but remove expand-all and collapse-al
   assert.equal(f.detail.collapsed.has(2), true);
 });
 
-test("a live update preserves collapse/sort/scroll state and updates the existing tree/count", async () => {
-  const f = fixture(); f.detail.sort = "top"; f.detail.collapsed.add(2); f.scroll.scrollTop = 421;
-  f.render(); f.live();
-  f.detail.posts.set(103, post(3)); f.detail.stream.push(103); f.detail.data.posts_count = 3;
-  f.calls.sessions[0].onChange({ opChanged: false });
-  assert.equal(f.detail.sort, "top"); assert.deepEqual([...f.detail.collapsed], [2]); assert.equal(f.scroll.scrollTop, 421);
-  assert.equal(f.root.querySelector(".reply-sort").value, "top");
-  assert.ok(f.root.querySelector('[data-post-number="3"]'));
-  assert.match(f.root.querySelector("#topic-reply-count").getAttribute("aria-label"), /2$/);
-});
-
-test("the historical pager excludes ids owned by live reads, exposes loadingIds, and preserves tombstones", async () => {
-  let release; const f = fixture({ livePending: new Set([103]), page: () => new Promise(resolve => { release = resolve; }) });
-  f.detail.stream.push(103, 104); f.live(); f.render();
-  assert.deepEqual(plain(f.api.pendingPostIds(f.detail)), [104]);
-  const reading = f.api.loadReplies();
-  assert.deepEqual([...f.detail.loadingIds], [104]); assert.equal(f.detail.moreBusy, true);
-  f.detail.live.tombstones.add(104);
-  release([post(4)]); await reading;
-  assert.equal(f.detail.posts.has(104), false); assert.equal(f.detail.loadingIds.size, 0); assert.equal(f.detail.moreBusy, false);
-  assert.equal(f.calls.kicked, 1); assert.deepEqual(f.calls.pages[0].ids, [104]);
-});
-
-test("switching/closing a topic stops its live session and aborts its reads before clearing controls", () => {
-  const f = fixture(); f.render(); f.live();
+test("switching/closing a topic cancels pending native replies and aborts reads before clearing controls", () => {
+  const f = fixture(); f.render();
   f.api.clearTopic();
-  assert.equal(f.calls.stopped, 1); assert.equal(f.detail.controller.signal.aborted, true); assert.equal(f.api.state.detail, null);
-  assert.equal(f.controls().length, 0); assert.equal(f.status.hidden, true);
+  assert.deepEqual(f.calls.cancelledReplies, [123]);
+  assert.equal(f.detail.controller.signal.aborted, true);
+  assert.equal(f.api.state.detail, null);
+  assert.equal(f.controls().length, 0);
 });
 
-test("a normal homepage title click fetches that topic, stays at root, and starts live only after data", async () => {
+test("a normal homepage title click fetches that topic, stays at root, and sends no live or presence requests", async () => {
   const f = fixture(); f.api.state.selected = null; f.api.state.detail = null;
   await f.api.selectTopic({ id: 123, title: "Title" });
   assert.equal(f.calls.requests.length, 1); assert.equal(f.calls.requests[0].path, "/t/123.json");
-  assert.equal(f.calls.sessions.length, 1); assert.equal(f.api.state.detail.data.id, 123);
+  assert.equal(f.api.state.detail.data.id, 123);
   assert.equal(f.location.href, "https://linux.do/"); assert.ok(f.controls().length > 0);
+});
+
+test("manual refresh-topic button re-fetches the current topic and cancels its previous pending reply", async () => {
+  const f = fixture(); f.render();
+  const refresh = f.root.querySelector('#reading-actions [data-action="refresh-topic"]');
+  assert.ok(refresh);
+  f.api.clicked({ target: refresh });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(f.calls.cancelledReplies, [123]);
+  assert.equal(f.calls.requests.length, 1);
+  assert.equal(f.calls.requests[0].path, "/t/123.json");
 });
 
 test("repeated clicks while the same topic loads share one GET and keep its controller alive", async () => {
@@ -412,7 +316,7 @@ test("repeated clicks while the same topic loads share one GET and keep its cont
   assert.equal(f.calls.requests.length, 1); assert.equal(signal.aborted, false);
   assert.equal(f.api.state.topicBusy, true);
   release(); await first;
-  assert.equal(f.api.state.topicBusy, false); assert.equal(f.calls.sessions.length, 1);
+  assert.equal(f.api.state.topicBusy, false);
 });
 
 test("a failed topic load can be explicitly retried without a stuck busy guard", async () => {
@@ -436,10 +340,11 @@ test("automatic reply pages carry the no-background-retry policy; explicit pages
   assert.equal((reader.match(/autoLoadLimit: 1/g) || []).length, 2);
 });
 
-test("reading pane CSS reserves separate toolbar/status/content rows and preserves hidden semantics", () => {
+test("reading pane CSS reserves toolbar and content rows without live-status rules and preserves hidden semantics", () => {
   const css = source("reader.css");
-  assert.match(css, /\.reading-pane\s*\{\s*grid-template-rows:\s*auto auto minmax\(0, 1fr\)/);
-  assert.match(css, /\.read-scroll\s*\{\s*grid-row:\s*3/);
+  assert.match(css, /\.list-pane,\s*\.reading-pane\s*\{[^}]*grid-template-rows:\s*auto minmax\(0, 1fr\)/);
+  assert.match(css, /\.read-scroll\s*\{\s*grid-row:\s*2/);
+  assert.doesNotMatch(css, /\.live-status|\.live-presence/);
   assert.match(css, /\[hidden\][\s\S]*display:\s*none\s*!important/);
 });
 
@@ -820,7 +725,7 @@ test("boost submit rejects oversized drafts and surfaces rate limits without ret
     posts: [post(1, { can_boost: true, boosts: [] })],
     changeResponse: () => { throw Object.assign(new Error("原站限流（表情评论）"), { status: 429, retryAfter: 5000, retryAt: Date.now() + 5000 }); }
   });
-  f.render(); f.live();
+  f.render();
   f.api.openMenu("boost", f.root.querySelector('[data-action="boost-compose"]'), { post: f.detail.posts.get(101), width: 332 });
   const editor = f.root.querySelector("#boost-editor");
   editor.append("一二三四五六七八九十一二三四五六七");
@@ -832,7 +737,6 @@ test("boost submit rejects oversized drafts and surfaces rate limits without ret
   await f.api.submitBoost(1);
   assert.equal(f.calls.changes.length, 1);
   assert.match(f.calls.notifications.at(-1), /限流/);
-  assert.equal(f.calls.paused.length, 1);
   assert.equal(f.detail.posts.get(101).boosts.length, 0, "a failed boost must not be added locally");
 });
 
@@ -921,17 +825,6 @@ test("latest sort waits for the existing page without duplicates then reads the 
   assert.equal(f.calls.pages.length, 2);
 });
 
-test("sort intent queued behind live work is canceled by another order or topic close", () => {
-  const f = fixture(); f.detail.stream.push(103, 104); f.live(); f.render();
-  f.detail.live.busy = true;
-  f.api.changeReplySort("newest");
-  assert.equal(f.calls.pages.length, 0); assert.equal(f.detail.sortLoadPending, true);
-  f.api.changeReplySort("oldest"); f.detail.live.busy = false;
-  f.api.maybeLoadSortedPage(); assert.equal(f.calls.pages.length, 0);
-  f.detail.live.busy = true; f.api.changeReplySort("newest"); f.api.clearTopic();
-  f.api.maybeLoadSortedPage(); assert.equal(f.calls.pages.length, 0);
-});
-
 test("latest page failures remain explicit and are not retried by render or subsequent idle status", async () => {
   const f = fixture({ page: () => { throw new Error("offline latest page"); } });
   f.detail.stream.push(103, 104); f.render(); f.api.changeReplySort("newest");
@@ -942,10 +835,10 @@ test("latest page failures remain explicit and are not retried by render or subs
   assert.equal(f.detail.attempted.has(104), false);
 });
 
-test("latest pagination skips unavailable and live-owned ids without reversing the canonical stream", () => {
-  const f = fixture({ livePending: new Set([105]) });
-  f.detail.stream.push(103, 104, 105, 106); f.detail.attempted.add(104); f.detail.sort = "newest"; f.live();
-  assert.deepEqual(plain(f.api.pendingPostIds(f.detail)), [106, 103]);
+test("latest pagination skips attempted ids without reversing the canonical stream", () => {
+  const f = fixture();
+  f.detail.stream.push(103, 104, 105, 106); f.detail.attempted.add(104); f.detail.sort = "newest";
+  assert.deepEqual(plain(f.api.pendingPostIds(f.detail)), [106, 105, 103]);
   assert.deepEqual(f.detail.stream, [101, 102, 103, 104, 105, 106]);
 });
 
@@ -1050,14 +943,13 @@ test("diagnostic menu marks challenge records and write challenge pauses without
       throw Object.assign(new Error("原站触发了 Cloudflare 人机验证"), { status: 403, challenge: true, requestSource: "draft" });
     }
   });
-  f.render(); f.live();
+  f.render();
   f.api.populateMenu("requests");
   assert.match(f.root.querySelector("#menu").textContent, /人机验证 \(429\)/);
 
   await f.api.replyTo(0);
   assert.equal(f.calls.notedChallenges.length, 1);
   assert.equal(f.calls.deferred.length, 0);
-  assert.equal(f.calls.paused.length, 1);
   assert.equal(f.root.querySelector("#challenge-banner").hidden, false);
   f.api.retryAfterChallenge();
   assert.equal(f.calls.reply.length, 1, "retrying after challenge never replays a write");

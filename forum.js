@@ -551,13 +551,17 @@
     return "/latest.json";
   }
 
+  function parseTopicList(data) {
+    if (!data?.topic_list || !Array.isArray(data.topic_list.topics)) return null;
+    const users = new Map((data.users || []).map(user => [user.id, user]));
+    const rows = data.topic_list.topics.map(topic => ({ ...topic, author: users.get(topic.posters?.[0]?.user_id) }));
+    return { rows, tags: data.topic_list.top_tags || [], next: data.topic_list.more_topics_url ? jsonPath(data.topic_list.more_topics_url) : null };
+  }
+
   async function feed(path, signal, options = {}) {
     const data = await request(path, { ...options, signal });
-    if (data.topic_list) {
-      const users = new Map((data.users || []).map(user => [user.id, user]));
-      const rows = data.topic_list.topics.map(topic => ({ ...topic, author: users.get(topic.posters?.[0]?.user_id) }));
-      return { rows, tags: data.topic_list.top_tags || [], next: data.topic_list.more_topics_url && jsonPath(data.topic_list.more_topics_url) };
-    }
+    const parsed = parseTopicList(data);
+    if (parsed) return parsed;
 
     const search = data.grouped_search_result;
     if (!search) throw new Error("原站返回了无法识别的话题列表。");
@@ -697,7 +701,7 @@
 
   globalThis.LDForum = {
     siteURL, safeURL, dateLabel, RequestQueue, requestQueue, request, change, account, topicPath, tagInfo, categoryPath,
-    prepareCSRF, isChallengeResponse,
+    prepareCSRF, isChallengeResponse, parseTopicList,
     feedPath, feed, postsPage, sidebar, cooked
   };
 })();

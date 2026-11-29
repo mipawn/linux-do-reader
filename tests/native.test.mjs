@@ -26,7 +26,7 @@ function evented() {
 }
 
 function fixture(options = {}) {
-  const outputs = [], subscriptions = [], cancellations = [], lookups = [], moduleRequests = [], draftGets = [], opened = [], records = [];
+  const outputs = [], lookups = [], moduleRequests = [], draftGets = [], opened = [], records = [];
   const listeners = new Map();
   const navigation = evented();
   navigation.addEventListener = navigation.on;
@@ -39,7 +39,11 @@ function fixture(options = {}) {
       getPropertyValue(key) { return styleValues.get(key) || ""; }
     } },
     querySelector(selector) { return selector === "button.login-button" ? options.loginControl : null; },
-    getElementById(id) { return id === "data-preloaded" && options.preloaded ? { textContent: JSON.stringify(options.preloaded) } : null; }
+    getElementById(id) {
+      if (id !== "data-preloaded") return null;
+      if (options.preloadedAttr) return { textContent: "", dataset: { preloaded: JSON.stringify(options.preloadedAttr) } };
+      return options.preloaded ? { textContent: JSON.stringify(options.preloaded) } : null;
+    }
   };
   const window = {
     location: { origin: options.origin || "https://linux.do", pathname: options.pathname || "/" },
@@ -47,24 +51,6 @@ function fixture(options = {}) {
     addEventListener(name, callback) { const list = listeners.get(name) || []; list.push(callback); listeners.set(name, list); },
     postMessage(value, origin) { outputs.push({ value: plain(value), origin }); }
   };
-  const bus = {
-    callbacks: [...(options.callbacks || [])],
-    subscribe(channel, func, last_id) {
-      subscriptions.push({ channel, func, last_id });
-      this.callbacks.push({ channel, func, last_id });
-      if (options.throwSubscribe === channel) throw new Error("subscribe unavailable");
-    },
-    unsubscribe(channel, func) {
-      assert.equal(typeof func, "function", "never remove native subscriptions by channel alone");
-      cancellations.push({ channel, func });
-      this.callbacks = this.callbacks.filter(item => item.channel !== channel || item.func !== func);
-    },
-    emit(channel, data, globalId, messageId) {
-      for (const item of [...this.callbacks]) if (item.channel === channel) { item.last_id = messageId; item.func(data, globalId, messageId); }
-    }
-  };
-  for (const name of ["start", "stop", "pause", "resume"]) bus[name] = () => { throw new Error(`must not call global ${name}`); };
-  if (options.unknownBus) bus.callbacks = undefined;
   const store = {
     createRecord(type, data) {
       const key = `${type}:${data.id}`;
@@ -123,8 +109,7 @@ function fixture(options = {}) {
   const services = {
     "service:current-user": Object.hasOwn(options, "user") ? options.user : new Record({ id: 7, username: "patrick", avatar_template: "/avatar/{size}.png", email: "private@example.test", csrf: "do-not-leak" }),
     "service:site": new Record({ categories: [{ id: 2, name: "开发", slug: "development", color: "0088CC", internal_secret: "not-public" }], top_tags: [{ id: 3, name: "js", count: 9, secret: "not-public" }] }),
-    "service:site-settings": { presence_enabled: options.presenceEnabled !== false, site_archived: options.siteArchived || false },
-    "service:message-bus": options.noBus ? null : bus,
+    "service:site-settings": { site_archived: options.siteArchived || false },
     "service:app-events": appEvents,
     "service:router": router,
     "service:store": store,
@@ -151,43 +136,51 @@ function fixture(options = {}) {
     await dispatch("message", { source: extra.source || window, origin: extra.origin || "https://linux.do", data: message });
     return outputs.map(item => item.value).findLast(item => item.type === "linux-do-reader:native-response" && item.requestId === id && item.clientId === message.clientId);
   }
-  const events = kind => outputs.map(item => item.value).filter(item => item.type === "linux-do-reader:native-event" && (!kind || item.kind === kind));
-  return { window, document, context, bus, appEvents, router, navigation, services, composer, store, opened, records, draftGets,
-    outputs, subscriptions, cancellations, lookups, moduleRequests, listeners, dispatch, request, events };
+  const events = () => outputs.map(item => item.value).filter(item => item.type === "linux-do-reader:native-event");
+  return { window, document, context, appEvents, router, navigation, services, composer, store, opened, records, draftGets,
+    outputs, lookups, moduleRequests, listeners, dispatch, request, events };
 }
 
-const watchPayload = (extra = {}) => ({ watchId: "watch-1", topicId: 123, topicLastId: 20, presenceLastId: -1, ...extra });
 const topic = (extra = {}) => ({ id: 123, title: "讨论", draft_key: "topic_123", draft_sequence: 5, details: { can_create_post: true }, post_stream: { stream: [10, 12], posts: [] }, ...extra });
 const floor = (extra = {}) => ({ id: 12, topic_id: 123, post_number: 2, username: "author", user_id: 8, avatar_template: "/avatar.png", post_type: 1, ...extra });
 
 // These tests intentionally stub the already running site services. No browser,
 // Discourse endpoint, external post, second poller or workspace build is needed.
 
-test("context only exposes preload/service metadata, not email, CSRF or a native presence initializer", async () => {
+test("context only exposes preload/service metadata without email, CSRF, presence, or MessageBus work", async () => {
   const f = fixture();
   const response = await f.request("context");
   assert.equal(response.ok, true);
   assert.equal(response.result.user.username, "patrick");
-  assert.equal(response.result.presenceEnabled, true);
+  assert.equal("presenceEnabled" in response.result, false);
   assert.deepEqual(response.result.tags, [{ id: 3, name: "js", count: 9 }]);
   assert.equal(response.result.categories[0].id, 2);
   assert.doesNotMatch(JSON.stringify(response), /private@example|do-not-leak|internal_secret|not-public/);
   assert.equal(f.lookups.includes("service:presence"), false);
+  assert.equal(f.lookups.includes("service:message-bus"), false);
   assert.equal(f.draftGets.length, 0);
-  assert.equal(f.subscriptions.length, 0);
   assert.ok(f.outputs.every(item => item.origin === "https://linux.do"));
+  assert.doesNotMatch(source, /\b(?:fetch|setInterval|setTimeout|XMLHttpRequest)\s*\(/);
 });
 
-test("preload fallback does not consume or reload page preload data", async () => {
-  const f = fixture({ noOwner: true, preloaded: {
-    currentUser: JSON.stringify({ id: 5, username: "cached", email: "private", authenticity_token: "secret" }),
-    site: JSON.stringify({ categories: [{ id: 6, name: "分享" }], top_tags: ["linux"] })
-  } });
-  const a = await f.request("context"), b = await f.request("context");
-  assert.equal(a.result.user.username, "cached");
-  assert.deepEqual(a.result, b.result);
-  assert.deepEqual(a.result.tags, [{ name: "linux" }]);
-  assert.doesNotMatch(JSON.stringify(a), /email|authenticity_token|secret/);
+test("preload fallback reads both script textContent and data-preloaded attribute without consuming preload data", async () => {
+  for (const preloadedOption of [
+    { preloaded: {
+      currentUser: JSON.stringify({ id: 5, username: "cached", email: "private", authenticity_token: "secret" }),
+      site: JSON.stringify({ categories: [{ id: 6, name: "分享" }], top_tags: ["linux"] })
+    } },
+    { preloadedAttr: {
+      currentUser: JSON.stringify({ id: 5, username: "cached", email: "private", authenticity_token: "secret" }),
+      site: JSON.stringify({ categories: [{ id: 6, name: "分享" }], top_tags: ["linux"] })
+    } }
+  ]) {
+    const f = fixture({ noOwner: true, ...preloadedOption });
+    const a = await f.request("context"), b = await f.request("context");
+    assert.equal(a.result.user.username, "cached");
+    assert.deepEqual(a.result, b.result);
+    assert.deepEqual(a.result.tags, [{ name: "linux" }]);
+    assert.doesNotMatch(JSON.stringify(a), /email|authenticity_token|secret/);
+  }
 });
 
 test("origin/source validation and one-time installation reject foreign page messages", async () => {
@@ -200,131 +193,17 @@ test("origin/source validation and one-time installation reject foreign page mes
   assert.equal(foreign.listeners.size, 0);
 });
 
-test("only the exact homepage permits context, watch and reply", async () => {
+test("only the exact homepage permits context and reply", async () => {
   for (const pathname of ["/t/123", "/topic/123", "/topic", "/latest", "/c/4", "/tag/linux", "/u/patrick", "/login", "//"]) {
     const f = fixture({ pathname });
-    for (const action of ["context", "watch", "reply"]) {
-      const response = await f.request(action, action === "watch" ? watchPayload() : { topic: topic(), post: floor() });
+    for (const action of ["context", "reply"]) {
+      const response = await f.request(action, { topic: topic(), post: floor() });
       assert.equal(response.ok, false, pathname);
       assert.equal(response.error.code, "NOT_HOMEPAGE", pathname);
     }
-    assert.equal(f.subscriptions.length, 0);
     assert.equal(f.opened.length, 0);
     assert.equal(f.draftGets.length, 0);
   }
-});
-
-test("topic snapshot cursor and exact presence channel use the existing singleton without a new poller", async () => {
-  const f = fixture();
-  const response = await f.request("watch", watchPayload({ presenceLastId: 31 }));
-  assert.equal(response.ok, true);
-  assert.equal(response.result.needsTopicSnapshot, false);
-  assert.deepEqual(f.subscriptions.map(({ channel, last_id }) => ({ channel, last_id })), [
-    { channel: "/topic/123", last_id: 20 }, { channel: "/presence/discourse-presence/reply/123", last_id: 31 }
-  ]);
-  assert.equal(f.lookups.includes("service:presence"), false);
-  assert.equal(f.draftGets.length, 0);
-  assert.doesNotMatch(source, /\b(?:fetch|setInterval|setTimeout|XMLHttpRequest)\s*\(/);
-});
-
-test("the actual last native callback cursor is preserved, even when other callbacks differ", async () => {
-  const first = { channel: "/topic/123", last_id: 90, func() {} };
-  const last = { channel: "/topic/123", last_id: 25, func() {} };
-  const presence = { channel: "/presence/discourse-presence/reply/123", last_id: 40, func() {} };
-  const f = fixture({ callbacks: [first, last, presence] });
-  const response = await f.request("watch", watchPayload({ topicLastId: 20, presenceLastId: 1 }));
-  assert.equal(response.result.needsTopicSnapshot, true);
-  assert.equal(f.subscriptions[0].last_id, 25);
-  assert.equal(f.subscriptions[1].last_id, 40);
-  assert.equal(first.last_id, 90);
-  assert.equal(last.last_id, 25);
-  assert.equal(presence.last_id, 40);
-  await f.request("unwatch", { watchId: "watch-1" });
-  assert.deepEqual(f.bus.callbacks, [first, last, presence]);
-  assert.equal(f.cancellations.length, 2);
-});
-
-test("older native cursors are not advanced and missing reader baselines request one snapshot", async () => {
-  const native = { channel: "/topic/123", last_id: 10, func() {} };
-  const f = fixture({ callbacks: [native] });
-  const response = await f.request("watch", watchPayload({ topicLastId: 20 }));
-  assert.equal(response.result.needsTopicSnapshot, false);
-  assert.equal(f.subscriptions[0].last_id, 10);
-  const fresh = fixture();
-  const unanchored = await fresh.request("watch", { watchId: "watch-1", topicId: 123 });
-  assert.equal(unanchored.result.needsTopicSnapshot, true);
-  assert.equal(fresh.subscriptions[0].last_id, -1);
-});
-
-test("unknown MessageBus callback shape fails safely without changing any native subscription", async () => {
-  const f = fixture({ unknownBus: true });
-  const response = await f.request("watch", watchPayload());
-  assert.equal(response.error.code, "MESSAGE_BUS_UNAVAILABLE");
-  assert.equal(f.subscriptions.length, 0);
-  const native = { channel: "/topic/123", func() {} };
-  const unsupported = fixture({ callbacks: [native] });
-  const failed = await unsupported.request("watch", watchPayload());
-  assert.equal(failed.error.code, "MESSAGE_BUS_UNSUPPORTED");
-  assert.deepEqual(unsupported.bus.callbacks, [native]);
-});
-
-test("topic and presence callbacks use the third message id and whitelist event payloads", async () => {
-  const f = fixture();
-  await f.request("watch", watchPayload());
-  f.bus.emit("/topic/123", { id: 14, post_number: 3, type: "created", version: 1, username: "new", raw: "private", csrf: "secret" }, 9000, 21);
-  f.bus.emit("/presence/discourse-presence/reply/123", { entering_users: [{ id: 5, username: "typing", avatar_template: "/avatar.png", email: "private" }], leaving_user_ids: [4, -1, "2"], count_delta: 1, token: "secret" }, 9001, 32);
-  assert.equal(f.events("topic")[0].messageId, 21);
-  assert.equal(f.events("presence")[0].messageId, 32);
-  assert.deepEqual(f.events("presence")[0].data.leaving_user_ids, [4]);
-  assert.equal(f.events("presence")[0].data.entering_users[0].username, "typing");
-  assert.doesNotMatch(JSON.stringify(f.events()), /private|secret|9000|9001/);
-});
-
-test("watch is idempotent and one client cannot release another client's watch", async () => {
-  const f = fixture({ presenceEnabled: false });
-  await f.request("watch", watchPayload());
-  await f.request("watch", watchPayload());
-  assert.equal(f.subscriptions.length, 1);
-  await f.request("unwatch", { watchId: "watch-1" }, { clientId: "someone-else" });
-  assert.equal(f.bus.callbacks.length, 1);
-  const response = await f.request("unwatch", { watchId: "watch-1" }, { fireAndForget: true });
-  assert.equal(response, undefined);
-  assert.equal(f.bus.callbacks.length, 0);
-});
-
-test("unwatch releases only this bridge's callbacks after leaving the homepage", async () => {
-  const native = { channel: "/topic/123", last_id: 22, func() {} };
-  const f = fixture({ callbacks: [native] });
-  await f.request("watch", watchPayload());
-  f.window.location.pathname = "/topic/123";
-  const response = await f.request("unwatch", { watchId: "watch-1" });
-  assert.equal(response.ok, true);
-  assert.equal(response.result.released, true);
-  assert.deepEqual(f.bus.callbacks, [native]);
-});
-
-test("pagehide, Ember SPA changes, Navigation API and stale stream delivery clean up our callbacks", async () => {
-  for (const mode of ["pagehide", "router", "page", "navigation", "stream"]) {
-    const native = { channel: "/notifications", last_id: 4, func() {} };
-    const f = fixture({ callbacks: [native] });
-    await f.request("watch", watchPayload());
-    if (mode !== "pagehide") f.window.location.pathname = "/t/123";
-    if (mode === "pagehide") await f.dispatch("pagehide", {});
-    if (mode === "router") f.router.trigger("routeDidChange");
-    if (mode === "page") f.appEvents.trigger("page:changed");
-    if (mode === "navigation") f.navigation.trigger("navigate", { destination: { url: "https://linux.do/topic/123" } });
-    if (mode === "stream") f.bus.emit("/topic/123", { type: "created", id: 15 }, 99, 21);
-    assert.deepEqual(f.bus.callbacks, [native], mode);
-    assert.equal(f.events().length, 0, mode);
-  }
-});
-
-test("partially failed subscriptions roll back only bridge callbacks", async () => {
-  const native = { channel: "/topic/123", last_id: 30, func() {} };
-  const f = fixture({ callbacks: [native], throwSubscribe: "/presence/discourse-presence/reply/123" });
-  const response = await f.request("watch", watchPayload());
-  assert.equal(response.ok, false);
-  assert.deepEqual(f.bus.callbacks, [native]);
 });
 
 test("reply builds native Topic/Post and opens REPLY with server draft identity and skipJumpOnSave", async () => {
@@ -563,53 +442,6 @@ test("leaving home while loading a draft cancels opening, and concurrent clicks 
   assert.equal(f.opened.length, 0);
 });
 
-test("only published post:created produces saved events; enqueued and cross-topic composer events do not", async () => {
-  const f = fixture();
-  await f.request("watch", watchPayload());
-  await f.request("reply", { topic: topic(), post: floor() });
-  f.appEvents.trigger("composer:saved");
-  f.appEvents.trigger("composer:created-post", { postId: 99 });
-  assert.equal(f.events("saved").length, 0);
-  f.appEvents.trigger("post:created", new Record({ id: 99, topic_id: 123, raw: "private body", cooked: "private rendered body" }));
-  f.appEvents.trigger("post:created", new Record({ id: 99, topic_id: 123 }));
-  f.appEvents.trigger("post:created", new Record({ id: 100, topic_id: 124 }));
-  assert.equal(f.events("saved").length, 1);
-  assert.deepEqual(f.events("saved")[0].data, { id: 99, topic_id: 123, type: "created", postId: 99, topicId: 123 });
-  assert.doesNotMatch(JSON.stringify(f.events()), /private body|private rendered/);
-});
-
-test("edited saves keep the captured session identity and repeated edits are not lost", async () => {
-  const f = fixture();
-  await f.request("watch", watchPayload());
-  await f.request("reply", { topic: topic(), post: floor() });
-  f.appEvents.trigger("composer:edited-post");
-  f.appEvents.trigger("composer:edited-post");
-  assert.equal(f.events("saved").length, 2);
-  assert.equal(f.events("saved")[0].data.type, "revised");
-  f.composer.model = new Record({ topic: new Record({ id: 124 }), post: new Record({ id: 99 }) });
-  f.appEvents.trigger("composer:will-open");
-  f.appEvents.trigger("composer:edited-post");
-  assert.equal(f.events("saved").length, 2);
-});
-
-test("unknown site settings remain unknown until ready, without caching presence as disabled", async () => {
-  const f = fixture();
-  f.services["service:site-settings"] = null;
-  assert.equal((await f.request("context")).result.presenceEnabled, null);
-  assert.equal((await f.request("watch", watchPayload())).error.code, "NATIVE_NOT_READY");
-  assert.equal(f.subscriptions.length, 0);
-  f.services["service:site-settings"] = { presence_enabled: true };
-  assert.equal((await f.request("watch", watchPayload())).result.presenceEnabled, true);
-  assert.equal(f.subscriptions.length, 2);
-  for (const enabled of [true, false]) {
-    const cached = fixture({ preloadValues: { siteSettings: { presence_enabled: enabled } } });
-    cached.services["service:site-settings"] = null;
-    assert.equal((await cached.request("context")).result.presenceEnabled, enabled);
-    assert.equal((await cached.request("watch", watchPayload())).result.presenceEnabled, enabled);
-    assert.equal(cached.subscriptions.length, enabled ? 2 : 1);
-  }
-});
-
 test("owned save guard retains native checks and force while preserving jump:false across save(true) recursion", async () => {
   const calls = [], result = {};
   const f = fixture({ nativeSave(force, opts, tail) {
@@ -659,14 +491,13 @@ test("save guard passes other contexts, models and paths the original argument i
 });
 
 test("save guard is restored by every owned cleanup without closing or clearing native drafts", async () => {
-  for (const mode of ["unwatch", "dispose", "will-open", "pagehide", "route"]) {
+  for (const mode of ["cancel-reply", "dispose", "will-open", "pagehide", "route"]) {
     const f = fixture();
     const descriptor = Object.getOwnPropertyDescriptor(f.composer, "save");
-    await f.request("watch", watchPayload());
     await f.request("reply", { topic: topic(), post: floor() });
     const model = f.composer.model;
     model.reply = "private unsaved draft";
-    if (mode === "unwatch") await f.request("unwatch", { watchId: "watch-1" });
+    if (mode === "cancel-reply") await f.request("cancel-reply", { topicId: 123 });
     if (mode === "dispose") await f.request("dispose", {});
     if (mode === "will-open") { f.composer.model = new Record({ topic: new Record({ id: 124 }) }); f.appEvents.trigger("composer:will-open"); }
     if (mode === "pagehide") await f.dispatch("pagehide", {});
@@ -698,52 +529,42 @@ test("existing plugin save behavior stays in the chain and a later wrapper is ne
   assert.equal(pluginCalls, 2);
 });
 
-test("dispose is fire-and-forget/off-home and scoped to one client's subscriptions and owned composer", async () => {
+test("dispose is fire-and-forget/off-home and scoped to one client's owned composer", async () => {
   const f = fixture();
   const original = f.composer.save;
-  await f.request("watch", watchPayload(), { clientId: "a" });
-  await f.request("watch", watchPayload({ topicId: 124 }), { clientId: "b" });
   await f.request("reply", { topic: topic(), post: floor() }, { clientId: "a" });
   const guarded = f.composer.save, model = f.composer.model;
   await f.request("dispose", {}, { clientId: "b" });
   assert.equal(f.composer.save, guarded);
-  assert.equal(f.bus.callbacks.length, 2);
-  assert.ok(f.bus.callbacks.every(item => item.channel.includes("123")));
   f.window.location.pathname = "/t/123";
   assert.equal(await f.request("dispose", {}, { clientId: "a", fireAndForget: true }), undefined);
   assert.equal(f.composer.save, original);
   assert.equal(f.composer.model, model);
-  assert.equal(f.bus.callbacks.length, 0);
 });
 
-test("disposing on the homepage cancels a late Draft.get even if watch failed before registering", async () => {
-  for (const noBus of [false, true]) {
-    let release;
-    const blocked = new Promise(resolve => { release = resolve; });
-    const f = fixture({ noBus, draftResponse: async () => { await blocked; return { draft: null, draft_sequence: 5 }; } });
-    await f.request("watch", watchPayload());
-    const response = f.request("reply", { topic: topic(), post: floor() });
-    await settle();
-    await f.request("dispose", {}, { fireAndForget: true });
-    release();
-    assert.equal((await response).error.code, "REPLY_CANCELLED");
-    assert.equal(f.window.location.pathname, "/");
-    assert.equal(f.opened.length, 0);
-    assert.equal(f.draftGets.length, 1);
-  }
+test("disposing on the homepage cancels a late Draft.get", async () => {
+  let release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const f = fixture({ draftResponse: async () => { await blocked; return { draft: null, draft_sequence: 5 }; } });
+  const response = f.request("reply", { topic: topic(), post: floor() });
+  await settle();
+  await f.request("dispose", {}, { fireAndForget: true });
+  release();
+  assert.equal((await response).error.code, "REPLY_CANCELLED");
+  assert.equal(f.window.location.pathname, "/");
+  assert.equal(f.opened.length, 0);
+  assert.equal(f.draftGets.length, 1);
 });
 
-test("unwatch only cancels that client's pending reply to the same topic", async () => {
+test("cancel-reply only cancels that client's pending reply to the same topic", async () => {
   for (const matching of [true, false]) {
     let release;
     const blocked = new Promise(resolve => { release = resolve; });
     const f = fixture({ draftResponse: async () => { await blocked; return { draft: null, draft_sequence: 5 }; } });
-    await f.request("watch", watchPayload());
-    await f.request("watch", watchPayload({ watchId: "watch-2", topicId: 124 }));
     const reply = f.request("reply", { topic: topic(), post: floor() });
     await settle();
     await f.request("dispose", {}, { clientId: "other-client" });
-    await f.request("unwatch", { watchId: matching ? "watch-1" : "watch-2" });
+    await f.request("cancel-reply", { topicId: matching ? 123 : 124 });
     release();
     const response = await reply;
     assert.equal(response.ok, !matching);
@@ -803,12 +624,10 @@ test("genuine native jqXHR server-wait headers report cooldown milliseconds with
   }
 });
 
-test("control characters cannot create ambiguous client/watch keys", async () => {
+test("control characters cannot create ambiguous client keys", async () => {
   const f = fixture();
   assert.equal(await f.request("context", {}, { clientId: "a\u0000b" }), undefined);
   assert.equal(f.outputs.length, 0);
-  assert.equal((await f.request("watch", watchPayload({ watchId: "b\u0000c" }))).error.code, "INVALID_WATCH");
-  assert.equal(f.subscriptions.length, 0);
 });
 
 test("a protected native save method fails before draft loading or opening", async () => {
@@ -817,18 +636,6 @@ test("a protected native save method fails before draft loading or opening", asy
   assert.equal((await f.request("reply", { topic: topic(), post: floor() })).ok, false);
   assert.equal(f.draftGets.length, 0);
   assert.equal(f.opened.length, 0);
-});
-
-test("published edit identity is captured from the actual native Post at explicit save time", async () => {
-  let f;
-  f = fixture({ nativeSave() { f.appEvents.trigger("composer:edited-post"); } });
-  await f.request("watch", watchPayload());
-  await f.request("reply", { topic: topic(), post: floor() });
-  f.composer.model.post = new Record({ id: 77, topic_id: 123, post_number: 4 });
-  f.composer.save(false, { jump: true });
-  assert.equal(f.events("saved")[0].data.id, 77);
-  assert.equal(f.events("saved")[0].data.topic_id, 123);
-  assert.equal(f.events("saved")[0].data.type, "revised");
 });
 
 test("an already saving native composer is never hydrated, retargeted or reopened", async () => {
@@ -845,31 +652,27 @@ test("an already saving native composer is never hydrated, retargeted or reopene
   assert.equal(f.opened.length, 0);
 });
 
-test("a late owned will-open hook does not remove jump protection, while another model cannot misreport edits", async () => {
+test("a late owned will-open hook does not remove jump protection, while another model releases it", async () => {
   const f = fixture({ nativeSave(force, opts) { return opts; } });
-  await f.request("watch", watchPayload());
   await f.request("reply", { topic: topic(), post: floor() });
   const guarded = f.composer.save;
   f.appEvents.trigger("composer:will-open");
   assert.equal(f.composer.save, guarded);
   assert.equal(f.composer.save(true, { jump: true }).jump, false);
   f.composer.model = new Record({ topic: new Record({ id: 124 }), post: new Record({ id: 99 }) });
-  f.appEvents.trigger("composer:edited-post");
-  assert.equal(f.events("saved").length, 0);
   const options = { jump: true };
   assert.equal(f.composer.save(false, options), options);
   assert.notEqual(f.composer.save, guarded);
 });
 
-test("explicit topic cleanup cancels a late Draft after watch failure without touching another client or topic", async () => {
+test("explicit topic cleanup cancels a late Draft without touching another client or topic", async () => {
   for (const [clientId, topicId, cancelled] of [["reader-client", 123, true], ["other-client", 123, false], ["reader-client", 124, false], ["reader-client", undefined, false]]) {
     let release;
     const blocked = new Promise(resolve => { release = resolve; });
-    const f = fixture({ noBus: true, draftResponse: async () => { await blocked; return { draft: null, draft_sequence: 5 }; } });
-    assert.equal((await f.request("watch", watchPayload())).ok, false);
+    const f = fixture({ draftResponse: async () => { await blocked; return { draft: null, draft_sequence: 5 }; } });
     const opening = f.request("reply", { topic: topic(), post: floor() });
     await settle();
-    await f.request("unwatch", { watchId: "watch-1", topicId }, { clientId });
+    await f.request("cancel-reply", { topicId }, { clientId, fireAndForget: true });
     release();
     const response = await opening;
     assert.equal(response.ok, !cancelled);
