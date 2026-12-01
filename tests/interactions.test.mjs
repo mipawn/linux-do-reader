@@ -75,7 +75,7 @@ const post = (floor, extra = {}) => ({ id: 100 + floor, topic_id: 123, post_numb
   user_id: 10 + floor, cooked: `<p>body${floor}</p>`, created_at: "2026-11-18T01:00:00Z", ...extra });
 const boost = (id, userId = 9, extra = {}) => ({ id, cooked: "<p>前排</p>", user: { id: userId, username: `u${userId}` }, ...extra });
 const enabled = "heart|+1|laughing|open_mouth|clap|confetti_ball|hugs|distorted_face|tieba_087|bili_057";
-function fixture({ posts = [post(1), post(2)], user = { id: 7 }, settings = {}, data = {}, change, confirm = true, savedSort } = {}) {
+function fixture({ posts = [post(1), post(2)], user = { id: 7 }, settings = {}, data = {}, change, confirm = true, savedSort, storage = new Map(), storageWriteError } = {}) {
   const root = new Node("root"); root._connected = true;
   const shell = new Node("div", "shell"), toolbar = new Node(), actions = new Node(), reading = new Node(), scroll = new Node();
   actions.id = "reading-actions"; reading.id = "reading"; scroll.id = "read-scroll";
@@ -104,8 +104,15 @@ function fixture({ posts = [post(1), post(2)], user = { id: 7 }, settings = {}, 
   const document = { readyState: "loading", hidden: false, createElement: tag => new Node(tag), addEventListener() {},
     getElementById: id => id === "data-preloaded" ? preloaded : null };
   const window = { location, addEventListener() {}, removeEventListener() {}, confirm(message) { calls.confirms.push(message); return confirm; } };
+  const localStorage = {
+    getItem: key => key === "ldr-native-tree:sort" ? savedSort ?? null : (storage.get(key) ?? null),
+    setItem: (key, value) => {
+      if (storageWriteError) throw storageWriteError;
+      storage.set(key, String(value));
+    }
+  };
   const context = vm.createContext({ URL, URLSearchParams, Intl, AbortController, DOMException, setTimeout, clearTimeout, Event, Node, Element: Node,
-    document, window, location, localStorage: { getItem: key => key === "ldr-native-tree:sort" ? savedSort ?? null : null },
+    document, window, location, localStorage,
     innerWidth: 1440, innerHeight: 900, performance: { now: () => 0 }, LDForum: forum,
     __root: root, __detail: detail, __user: user, __calls: calls });
   for (const name of ["navigation.js", "discussions.js", "scrolling.js", "polls.js"]) vm.runInContext(source(name), context);
@@ -117,12 +124,13 @@ function fixture({ posts = [post(1), post(2)], user = { id: 7 }, settings = {}, 
     notify = message => __calls.notifications.push(message);
     globalThis.readerTest = { state, renderReading, clicked, keydown, openMenu, closeMenu, populateMenu, canBoost,
       reactionAllowed, toggleReaction, submitBoost, deleteBoost, boostRaw, boostStats, insertBoostEmoji,
-      updateBoostComposer, interactionPointer, clearInteractionTimers, initialReplySort, changeReplySort, topicReplyCount };
+      updateBoostComposer, interactionPointer, clearInteractionTimers, initialReplySort, changeReplySort,
+      getSavedTopicSort, saveTopicSort, topicSortStorageKey, topicReplyCount };
     const requestedAtStart = false;
   `);
   vm.runInContext(script, context);
   const api = context.readerTest;
-  return { api, calls, detail, root, menu, render: () => api.renderReading(),
+  return { api, calls, detail, root, menu, storage, render: () => api.renderReading(),
     card: floor => root.querySelector(`[data-post-number="${floor}"]`),
     click: target => api.clicked({ target, preventDefault() {} }),
     key: (target, key, extra = {}) => {
@@ -383,15 +391,56 @@ test("initial reply order defaults to oldest regardless of native or site prefer
   assert.equal(native.calls.requests.length, 0); assert.equal(native.calls.changes.length, 0);
 });
 
-test("explicit reader order applies only to the current topic and does not affect later topics", () => {
+test("explicit reader order persists per topic without affecting other topics or native preference", () => {
   const f = fixture({ savedSort: "new", settings: { nested_replies_default_sort: "newest" } }); f.render();
   f.api.changeReplySort("top");
   assert.equal(f.detail.sort, "top");
+  assert.equal(f.api.initialReplySort(null, 123), "top");
+  assert.equal(f.api.initialReplySort(null, 456), "oldest");
   assert.equal(f.api.initialReplySort(), "oldest");
   f.api.changeReplySort("newest");
   assert.equal(f.detail.sort, "newest");
-  assert.equal(f.api.initialReplySort(), "oldest");
-  assert.equal(f.api.initialReplySort("/t/topic/123?sort=new"), "newest");
+  assert.equal(f.api.initialReplySort(null, 123), "newest");
+  assert.equal(f.api.initialReplySort(null, 456), "oldest");
+  assert.equal(f.api.initialReplySort("/t/topic/123?sort=top", 123), "top");
+  assert.equal(f.storage.has("ldr-native-tree:sort"), false);
+});
+
+test("topic sort LRU cache persists across reloads, promotes on read, evicts oldest, and handles storage failures", () => {
+  const storage = new Map();
+  const first = fixture({ storage });
+  first.render();
+  first.api.changeReplySort("newest");
+  assert.equal(first.storage.get(first.api.topicSortStorageKey), JSON.stringify([[123, "newest"]]));
+
+  // Reloading in a fresh reader instance restores topic 123's saved sort while leaving others at oldest.
+  const reloaded = fixture({ storage });
+  assert.equal(reloaded.api.initialReplySort(null, 123), "newest");
+  assert.equal(reloaded.api.initialReplySort(null, 999), "oldest");
+
+  // Eviction and touch-on-read preserve insertion/access order even with non-ascending integer topic IDs.
+  const lruStorage = new Map();
+  const lru = fixture({ storage: lruStorage });
+  lru.api.saveTopicSort(500, "top", 3);
+  lru.api.saveTopicSort(10, "newest", 3);
+  lru.api.saveTopicSort(300, "top", 3);
+  assert.equal(lru.api.getSavedTopicSort(500, 3), "top");
+  lru.api.saveTopicSort(10, "oldest", 3);
+  lru.api.saveTopicSort(42, "newest", 3);
+  assert.deepEqual(JSON.parse(lruStorage.get(lru.api.topicSortStorageKey)), [[500, "top"], [10, "oldest"], [42, "newest"]]);
+  assert.equal(lru.api.getSavedTopicSort(300, 3), null);
+
+  // Corrupted storage entries are ignored safely.
+  const corrupted = fixture({ storage: new Map([[first.api.topicSortStorageKey, "{broken"]]) });
+  assert.equal(corrupted.api.initialReplySort(null, 123), "oldest");
+  const dirty = fixture({ storage: new Map([[first.api.topicSortStorageKey, JSON.stringify([["__proto__", "top"], [-5, "top"], [8, "bad"], [9, "top"], [9, "newest"]])]]) });
+  assert.equal(dirty.api.initialReplySort(null, 9), "newest");
+  assert.equal(dirty.api.initialReplySort(null, 8), "oldest");
+
+  // Storage quota/write errors fall back cleanly to in-memory LRU without throwing.
+  const memoryOnly = fixture({ storageWriteError: new Error("QuotaExceededError") });
+  memoryOnly.api.saveTopicSort(77, "top");
+  assert.equal(memoryOnly.api.initialReplySort(null, 77), "top");
 });
 
 test("topic counts remain visible with labels, zero views and a missing original post", () => {

@@ -159,10 +159,93 @@
     return summary;
   }
 
-  function initialReplySort(path) {
+  const topicSortStorageKey = "linux-do-reader-topic-sorts";
+  const topicSortCacheLimit = 200;
+  const replySortValues = new Set(["oldest", "newest", "top"]);
+  const memoryTopicSorts = new Map();
+  let topicSortStorageFailed = false;
+
+  function validTopicId(value) {
+    const id = Number(value);
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
+  }
+
+  function canUseTopicSortStorage() {
+    try {
+      return typeof localStorage !== "undefined" &&
+        typeof localStorage.getItem === "function" &&
+        typeof localStorage.setItem === "function";
+    } catch { return false; }
+  }
+
+  function sanitizeTopicSortEntries(raw, limit = topicSortCacheLimit) {
+    if (!Array.isArray(raw)) return [];
+    const map = new Map();
+    for (const item of raw) {
+      if (!Array.isArray(item) || item.length < 2) continue;
+      const id = validTopicId(item[0]);
+      const sort = item[1];
+      if (id == null || !replySortValues.has(sort)) continue;
+      map.delete(id);
+      map.set(id, sort);
+    }
+    const entries = [...map.entries()];
+    return entries.length > limit ? entries.slice(-limit) : entries;
+  }
+
+  function readTopicSortEntries(limit = topicSortCacheLimit) {
+    if (!topicSortStorageFailed && canUseTopicSortStorage()) {
+      try {
+        const raw = localStorage.getItem(topicSortStorageKey);
+        if (raw == null || raw === "") return [];
+        return sanitizeTopicSortEntries(JSON.parse(raw), limit);
+      } catch {}
+    }
+    const entries = [...memoryTopicSorts.entries()];
+    return entries.length > limit ? entries.slice(-limit) : entries;
+  }
+
+  function writeTopicSortEntries(entries, limit = topicSortCacheLimit) {
+    const trimmed = entries.length > limit ? entries.slice(-limit) : entries;
+    memoryTopicSorts.clear();
+    for (const [id, sort] of trimmed) memoryTopicSorts.set(id, sort);
+    if (!canUseTopicSortStorage()) return;
+    try {
+      localStorage.setItem(topicSortStorageKey, JSON.stringify(trimmed));
+      topicSortStorageFailed = false;
+    } catch {
+      topicSortStorageFailed = true;
+    }
+  }
+
+  function getSavedTopicSort(topicId, limit = topicSortCacheLimit) {
+    const id = validTopicId(topicId);
+    if (id == null) return null;
+    const entries = readTopicSortEntries(limit);
+    const index = entries.findIndex(([entryId]) => entryId === id);
+    if (index < 0) return null;
+    const [, sort] = entries[index];
+    if (index !== entries.length - 1) {
+      entries.splice(index, 1);
+      entries.push([id, sort]);
+      writeTopicSortEntries(entries, limit);
+    }
+    return sort;
+  }
+
+  function saveTopicSort(topicId, sort, limit = topicSortCacheLimit) {
+    const id = validTopicId(topicId);
+    if (id == null || !replySortValues.has(sort)) return;
+    const entries = readTopicSortEntries(limit).filter(([entryId]) => entryId !== id);
+    entries.push([id, sort]);
+    writeTopicSortEntries(entries, limit);
+  }
+
+  function initialReplySort(path, topicId) {
     const aliases = new Map([["old", "oldest"], ["new", "newest"], ["top", "top"], ["oldest", "oldest"], ["newest", "newest"]]);
     const explicit = path && forum.safeURL(path)?.searchParams.get("sort");
-    return aliases.has(explicit) ? aliases.get(explicit) : "oldest";
+    if (aliases.has(explicit)) return aliases.get(explicit);
+    return getSavedTopicSort(topicId) || "oldest";
   }
 
   function parsePayload(value) {
@@ -1297,15 +1380,17 @@
       if (!data.post_stream?.posts?.length) throw new Error("原站未返回可阅读的楼层。");
       const posts = new Map(data.post_stream.posts.map(post => [post.id, post]));
       const stream = data.post_stream.stream || [...posts.keys()];
-      const sort = initialReplySort(topic.readerPath);
+      const sort = initialReplySort(topic.readerPath, data.id ?? topic.id);
+      const needsLatestPage = sort === "newest" && !(initialFloor > 1) && stream.some(id => !posts.has(id));
       state.detail = { data, stream, posts, attempted: new Set(posts.keys()), collapsed: new Set(), expandedLinks: new Set(), controller,
-        pendingFloor: initialFloor || null, moreBusy: false, sort, sortLoadPending: sort === "newest", retryAt: 0 };
+        pendingFloor: initialFloor || null, moreBusy: false, sort, sortLoadPending: needsLatestPage, retryAt: 0 };
       resetReplyPager(state.detail);
       rememberTags(data.tags);
       state.challengeCleared = false;
       renderChallengeBanner();
       renderReading();
       if (initialFloor && initialFloor > 1) focusPost(initialFloor, false);
+      else maybeLoadSortedPage();
     } catch (error) {
       if (controller.signal.aborted) return;
       state.topicError = error.message;
@@ -1539,6 +1624,7 @@
     const detail = state.detail;
     if (!detail || !["oldest", "newest", "top"].includes(value) || detail.sort === value) return;
     detail.sort = value;
+    saveTopicSort(detail.data.id, value);
     detail.sortGeneration = (detail.sortGeneration || 0) + 1;
     detail.sortLoadPending = value === "newest" && pendingPostIds(detail).length > 0;
     if (value === "newest" && detail.retryAt <= Date.now()) detail.moreError = null;

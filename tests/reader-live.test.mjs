@@ -102,7 +102,12 @@ function fixture({ posts = [post(1), post(2)], user = { id: 7 }, data: changes =
     dateLabel: value => value || "", topicPath: (topic, floor) => `/t/topic/${topic.id}${floor ? `/${floor}` : ""}`,
     tagInfo: tag => typeof tag === "string" ? { name: tag, slug: tag } : tag,
     cooked(value) { calls.cooked.push(value); const node = new Node("div", "cooked"); node.textContent = value; return node; },
-    async request(path, options) { calls.requests.push({ path, options }); if (topicResponse) await topicResponse(path, options); return { ...data, post_stream: { stream: [...detail.stream], posts } }; },
+    async request(path, options) {
+      calls.requests.push({ path, options });
+      if (topicResponse) await topicResponse(path, options);
+      const requestedId = Number(path.match(/^\/t\/(\d+)\.json$/)?.[1] || data.id);
+      return { ...data, id: requestedId, post_stream: { stream: [...detail.stream], posts } };
+    },
     async postsPage(topicId, ids, signal, options) { calls.pages.push({ topicId, ids: [...ids], signal, options }); return page ? page(ids, signal) : ids.map(id => post(id - 100)); },
     async change(path, method, body, options) {
       calls.changes.push({ path, method, body: body === undefined ? null : plain(body), options });
@@ -122,8 +127,10 @@ function fixture({ posts = [post(1), post(2)], user = { id: 7 }, data: changes =
   const document = { readyState: "loading", hidden: false, activeElement: null, createElement: tag => new Node(tag), addEventListener() {},
     getElementById: id => id === "data-preloaded" ? preloadedNode : null };
   const window = { location, addEventListener() {}, removeEventListener() {} };
+  const storage = new Map();
+  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)) };
   const context = vm.createContext({ URL, URLSearchParams, Intl, AbortController, DOMException, setTimeout, clearTimeout, Node, Element: Node,
-    document, window, location, innerWidth: 1440, innerHeight: 900, performance: { now: () => 0 }, LDForum: forum,
+    document, window, location, localStorage, innerWidth: 1440, innerHeight: 900, performance: { now: () => 0 }, LDForum: forum,
     __root: root, __detail: detail, __bridge: bridge, __calls: calls, __user: user });
   vm.runInContext(source("navigation.js"), context);
   vm.runInContext(source("discussions.js"), context);
@@ -842,7 +849,7 @@ test("latest pagination skips attempted ids without reversing the canonical stre
   assert.deepEqual(f.detail.stream, [101, 102, 103, 104, 105, 106]);
 });
 
-test("changing sort on one topic does not carry over when opening another topic", async () => {
+test("changing sort on one topic does not carry over when opening another topic, and reopening or refreshing restores that topic's sort", async () => {
   const f = fixture({ posts: [post(1), post(2)] });
   f.render();
   f.api.changeReplySort("newest");
@@ -851,6 +858,27 @@ test("changing sort on one topic does not carry over when opening another topic"
   assert.equal(f.api.state.detail.sort, "oldest");
   assert.equal(f.api.state.detail.sortLoadPending, false);
   assert.equal(f.root.querySelector("#reply-sort").value, "oldest");
+
+  // Reopening topic 123 when all replies are already loaded restores "newest" without extra tail-page GETs.
+  await f.api.selectTopic({ id: 123, title: "Title" });
+  assert.equal(f.api.state.detail.sort, "newest");
+  assert.equal(f.api.state.detail.sortLoadPending, false);
+  assert.equal(f.root.querySelector("#reply-sort").value, "newest");
+  assert.equal(f.calls.pages.length, 0);
+
+  // Manual refresh preserves the topic's saved sort.
+  f.api.changeReplySort("top");
+  f.api.clicked({ target: f.root.querySelector('#reading-actions [data-action="refresh-topic"]') });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(f.api.state.detail.sort, "top");
+  assert.equal(f.root.querySelector("#reply-sort").value, "top");
+
+  // Reopening a topic saved as "newest" with unloaded tail posts fetches the newest page immediately.
+  f.detail.stream.push(103, 104);
+  await f.api.selectTopic({ id: 789, title: "Long Topic", readerPath: "https://linux.do/t/topic/789?sort=new" });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(f.calls.pages.length, 1);
+  assert.deepEqual(f.calls.pages[0].ids, [104, 103]);
 });
 
 test("failed reply pagination and cooldown countdown ticks update only .reply-footer without rebuilding reply cards or jumping scroll", async () => {
