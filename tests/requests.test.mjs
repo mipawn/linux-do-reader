@@ -72,7 +72,8 @@ test("request diagnostics are bounded snapshots of local whitelisted classificat
     ["/latest.json", "话题列表"], ["/site.json", "社区元数据"], ["/session/current.json", "登录状态"],
     ["/session/csrf.json", "操作准备"], ["/search.json?q=SECRET", "搜索"],
     ["/t/private-slug/992233.json", "话题详情"], ["/t/992233/posts.json?post_ids[]=998877", "回复分页"],
-    ["/bookmarks/887766.json", "书签操作"], ["/t/992233/notifications", "话题通知设置"]
+    ["/bookmarks/887766.json", "书签操作"], ["/t/992233/notifications", "话题通知设置"],
+    ["/u/neo/card.json", "用户面板"]
   ];
   for (const [path, label] of cases) {
     await f.forum.request(path);
@@ -662,4 +663,51 @@ test("plain Discourse 429 and ordinary non-CF HTML 403/200 keep existing handlin
   await assert.rejects(plain403.forum.request("/latest.json"), error => error.status === 403 && !error.challenge);
   const html200 = fixture(() => ({ status: 200, headers: { "content-type": "text/html" }, text: "<html><body>Login</body></html>" }));
   await assert.rejects(html200.forum.request("/bookmarks.json", { method: "POST" }), error => !error.challenge && /无法识别/.test(error.message));
+});
+
+test("postByNumber classifies diagnostics safely and validates server payloads", async () => {
+  const f = fixture(url => {
+    if (url.startsWith("/posts/by_number/992233/22.json")) {
+      return { payload: { id: 25634131, post_number: 22, username: "mipawn", cooked: "<p>hello</p>" } };
+    }
+    if (url.startsWith("/posts/by_number/992233/99.json")) {
+      return { payload: { invalid: true } };
+    }
+    return {};
+  });
+
+  const post22 = await f.forum.postByNumber(992233, 22);
+  assert.equal(post22.id, 25634131);
+  assert.equal(post22.post_number, 22);
+  assert.equal(f.forum.requestQueue.diagnostics().at(-1).requestSource, "回复分页");
+
+  await assert.rejects(f.forum.postByNumber(992233, 99), /有效的楼层内容/);
+  assert.doesNotMatch(JSON.stringify(f.forum.requestQueue.diagnostics()), /992233|25634131/);
+});
+
+test("request headers, fetch mode, and same-origin topic referrer match native ajax semantics", async () => {
+  const f = fixture(() => ({ status: 200, payload: {} }));
+  f.forum.setLoggedIn(true);
+  f.forum.setReferrer("/t/topic/123");
+
+  await f.forum.request("/latest.json");
+  await f.forum.request("/t/123/posts.json?post_ids[]=101");
+  await f.forum.request("/u/neo/card.json?include_post_count_for=123", { referrer: "/t/topic/123" });
+  await f.forum.request("/u/neo/card.json", { referrer: "https://evil.example/phish" });
+
+  assert.equal(f.calls.length, 4);
+  const [feedCall, postsCall, cardWithRef, cardBadRef] = f.calls;
+  for (const call of f.calls) {
+    assert.equal(call.options.mode, "cors");
+    assert.equal(call.options.credentials, "same-origin");
+    assert.equal(call.options.headers.Accept, "application/json, text/javascript, */*; q=0.01");
+    assert.equal(call.options.headers["X-Requested-With"], "XMLHttpRequest");
+    assert.equal(call.options.headers["Discourse-Logged-In"], "true");
+    assert.equal(call.options.headers["Discourse-Present"], "true");
+  }
+  assert.equal(feedCall.options.referrer, undefined);
+  assert.equal(postsCall.options.referrer, "https://linux.do/t/topic/123");
+  assert.equal(cardWithRef.options.referrer, "https://linux.do/t/topic/123");
+  assert.equal(cardBadRef.options.referrer, undefined);
+  assert.equal(f.forum.requestQueue.diagnostics().at(-1).requestSource, "用户面板");
 });

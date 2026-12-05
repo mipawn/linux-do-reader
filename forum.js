@@ -37,6 +37,7 @@
     presence: "正在回复状态", liveTopic: "实时话题补读", livePosts: "实时楼层更新", live: "实时更新",
     topic: "话题详情", posts: "回复分页", feed: "话题列表", search: "搜索", metadata: "社区元数据",
     account: "登录状态", csrf: "操作准备", bookmark: "书签操作", notification: "话题通知设置", poll: "投票操作",
+    userCard: "用户面板",
     draft: "原版草稿读取", composer: "原版编辑器", read: "其他读取", write: "其他操作"
   });
   const allowedSources = new Set(Object.values(sourceLabels));
@@ -46,7 +47,7 @@
   function inferSource(url, method) {
     const path = url.pathname;
     if (path === "/presence/get.json") return sourceLabels.presence;
-    if (/^\/t\/[^/]+\/posts\.json$/.test(path)) return sourceLabels.posts;
+    if (/^\/t\/[^/]+\/posts\.json$/.test(path) || /^\/posts\/by_number\/\d+\/\d+\.json$/.test(path)) return sourceLabels.posts;
     if (/^\/t\/(?:[^/]+\/)*[^/]+\.json$/.test(path)) return sourceLabels.topic;
     if (/^\/t\/[^/]+\/notifications(?:\.json)?$/.test(path)) return sourceLabels.notification;
     if (/^\/bookmarks(?:\/[^/]+)?\.json$/.test(path)) return sourceLabels.bookmark;
@@ -55,6 +56,7 @@
     if (path === "/session/current.json") return sourceLabels.account;
     if (["/site.json", "/tags.json"].includes(path)) return sourceLabels.metadata;
     if (path === "/search.json") return sourceLabels.search;
+    if (/^\/u\/[^/]+\/card\.json$/.test(path)) return sourceLabels.userCard;
     if (/^\/(?:latest|new|unread|top|hot|filter)\.json$/.test(path) || /^\/(?:c|tag)\//.test(path)) return sourceLabels.feed;
     return method === "GET" ? sourceLabels.read : sourceLabels.write;
   }
@@ -398,12 +400,36 @@
     return delays.length ? Math.max(...delays) : fallback;
   }
 
-  async function request(path, { signal, method = "GET", body, csrf, keepalive = false, headers: extraHeaders, priority = 0, background = false, requestSource } = {}) {
+  let loggedInState = null;
+  let activeTopicReferrer = null;
+  function setLoggedIn(value) { loggedInState = typeof value === "boolean" ? value : null; }
+  function setReferrer(path) {
+    const url = path ? safeURL(path) : null;
+    activeTopicReferrer = url?.origin === siteURL ? url.href : null;
+  }
+  function isLoggedIn() {
+    if (loggedInState !== null) return loggedInState;
+    try {
+      return typeof document !== "undefined" && !!document.querySelector?.(".current-user");
+    } catch { return false; }
+  }
+
+  async function request(path, { signal, method = "GET", body, csrf, keepalive = false, headers: extraHeaders, priority = 0, background = false, requestSource, referrer } = {}) {
     const url = safeURL(path);
     if (url?.origin !== siteURL) throw new Error("原站返回了无效的地址。");
     method = method.toUpperCase();
     requestSource = safeSource(requestSource) || inferSource(url, method);
-    const headers = { Accept: "application/json", "X-Requested-With": "XMLHttpRequest", ...extraHeaders };
+    const headers = {
+      Accept: "application/json, text/javascript, */*; q=0.01",
+      "X-Requested-With": "XMLHttpRequest",
+      ...(isLoggedIn() ? { "Discourse-Logged-In": "true" } : {}),
+      ...(typeof document === "undefined" || document.visibilityState !== "hidden" ? { "Discourse-Present": "true" } : {}),
+      ...extraHeaders
+    };
+    const topicScoped = /^\/(?:t\/[^/]+\/(?:posts\.json|notifications)|posts\/by_number\/|discourse-reactions\/|discourse-boosts\/|bookmarks(?:\/|$)|polls\/)/.test(url.pathname);
+    const chosenReferrer = referrer !== undefined ? referrer : (topicScoped ? activeTopicReferrer : null);
+    const refURL = chosenReferrer ? safeURL(chosenReferrer) : null;
+    const sameOriginReferrer = refURL?.origin === siteURL ? refURL.href : undefined;
     if (csrf) headers["X-CSRF-Token"] = csrf;
     if (body) headers["Content-Type"] = "application/json";
     const perform = async reportStatus => {
@@ -430,7 +456,8 @@
           if (controller.signal.aborted) throw controller.signal.reason;
           const response = await fetch(url.pathname + url.search, {
             signal: controller.signal, method, headers, body: body && JSON.stringify(body), keepalive,
-            credentials: "same-origin", mode: "same-origin"
+            credentials: "same-origin", mode: "cors",
+            ...(sameOriginReferrer ? { referrer: sameOriginReferrer } : {})
           });
           if (controller.signal.aborted) throw controller.signal.reason;
           reportStatus(response.status);
@@ -588,6 +615,14 @@
     return data.post_stream.posts;
   }
 
+  async function postByNumber(topicId, floor, signal, options = {}) {
+    const data = await request(`/posts/by_number/${Number(topicId)}/${Number(floor)}.json`, { ...options, signal });
+    if (!Number.isSafeInteger(data?.id) || !Number.isSafeInteger(data?.post_number)) {
+      throw new Error("原站未返回有效的楼层内容，请重试。");
+    }
+    return data;
+  }
+
   function sidebar() {
     const wrappers = [...document.querySelectorAll(".sidebar-section-wrapper, .sidebar-section")];
     return wrappers.filter(section => !wrappers.some(other => other !== section && other.contains(section)))
@@ -639,7 +674,7 @@
         if (source.matches("img")) {
           target.alt = source.alt;
           target.loading = "lazy";
-          target.referrerPolicy = "no-referrer";
+          target.referrerPolicy = media.origin === siteURL ? "strict-origin-when-cross-origin" : "no-referrer";
           if (source.classList.contains("emoji") || source.classList.contains("emoji-custom")) target.className = "emoji";
           const width = Number(source.getAttribute("width"));
           const height = Number(source.getAttribute("height"));
@@ -701,7 +736,7 @@
 
   globalThis.LDForum = {
     siteURL, safeURL, dateLabel, RequestQueue, requestQueue, request, change, account, topicPath, tagInfo, categoryPath,
-    prepareCSRF, isChallengeResponse, parseTopicList,
-    feedPath, feed, postsPage, sidebar, cooked
+    prepareCSRF, isChallengeResponse, parseTopicList, setLoggedIn, setReferrer,
+    feedPath, feed, postsPage, postByNumber, sidebar, cooked
   };
 })();

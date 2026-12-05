@@ -232,8 +232,8 @@ test("safe URLs allow HTTPS relatives but reject executable, insecure, credentia
 });
 
 test("cooked wraps ordinary images in original anchors, recreates metadata and strips active attributes", () => {
-  const f = fixture('<img src="/safe.png" onerror="bad()" data-ld-image-src="javascript:bad()" data-ld-image-link="bad" alt="示例">');
-  const image = f.images()[0], link = image.closest("a");
+  const f = fixture('<img src="/safe.png" onerror="bad()" data-ld-image-src="javascript:bad()" data-ld-image-link="bad" alt="示例"><img src="https://cdn.example/ext.png" alt="外链">');
+  const [image, external] = f.images(), link = image.closest("a");
   assert.equal(image.dataset.ldImageSrc, "https://linux.do/safe.png");
   assert.equal(image.hasAttribute("onerror"), false);
   assert.equal(image.hasAttribute("data-ld-image-link"), false);
@@ -241,7 +241,8 @@ test("cooked wraps ordinary images in original anchors, recreates metadata and s
   assert.equal(link.dataset.ldImageLink, link.href);
   assert.equal(link.target, "_blank");
   assert.equal(link.rel, "noopener noreferrer");
-  assert.equal(image.referrerPolicy, "no-referrer");
+  assert.equal(image.referrerPolicy, "strict-origin-when-cross-origin");
+  assert.equal(external.referrerPolicy, "no-referrer");
 });
 
 test("cooked preserves valid intrinsic dimensions on ordinary images while omitting invalid or emoji dimensions", () => {

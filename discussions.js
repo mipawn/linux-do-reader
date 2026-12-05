@@ -65,7 +65,8 @@
           id: Number.isSafeInteger(user.id) ? user.id : null,
           username: typeof user.username === "string" ? user.username : "",
           name: typeof user.name === "string" ? user.name : "",
-          avatar_template: typeof user.avatar_template === "string" ? user.avatar_template : null
+          avatar_template: typeof user.avatar_template === "string" ? user.avatar_template : null,
+          ...(Number.isInteger(user.trust_level) ? { trust_level: user.trust_level } : {})
         }
       });
     }

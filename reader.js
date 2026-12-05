@@ -20,7 +20,7 @@
     challengeCleared: false, listChallenge: false, topicChallenge: false
   };
   const outletClass = "ld-reader-active";
-  let host, root, listRequest, topicRequest, outlet, modeSwitch, nativeHeader, headerObserver, listPager, replyPager;
+  let host, root, listRequest, topicRequest, userCardRequest, outlet, modeSwitch, nativeHeader, headerObserver, listPager, replyPager;
   let pendingOpen = false, readerMode = true, originalLocation, originalPosition, contextLoaded = false;
   let nativeClient, contextRequest, imagePreview, polls;
   let recoveryTimer;
@@ -88,7 +88,32 @@
     return node;
   }
 
-  function avatar(user, size = 24) {
+  function validUsername(value) {
+    if (typeof value !== "string") return "";
+    const name = value.trim();
+    return name && name.length <= 120 && !/[\s/?#\u0000-\u001f\u007f]/.test(name) ? name : "";
+  }
+
+  function userCardSeed(user) {
+    if (!user || typeof user !== "object") return null;
+    const username = validUsername(user.username);
+    if (!username) return null;
+    return {
+      username,
+      name: typeof user.name === "string" ? user.name.trim() : "",
+      display_username: typeof user.display_username === "string" ? user.display_username.trim() : "",
+      avatar_template: typeof user.avatar_template === "string" ? user.avatar_template : null,
+      trust_level: Number.isInteger(user.trust_level) ? user.trust_level : null,
+      admin: user.admin === true,
+      moderator: user.moderator === true
+    };
+  }
+
+  function imageReferrerPolicy(url) {
+    return url?.origin === (forum.siteURL || "https://linux.do") ? "strict-origin-when-cross-origin" : "no-referrer";
+  }
+
+  function avatar(user, size = 24, options = {}) {
     const wrap = element("span", "avatar");
     wrap.style.setProperty("--avatar", size + "px");
     const initials = (user?.display_username || user?.username || "?").slice(0, 1).toUpperCase();
@@ -102,13 +127,31 @@
       image.alt = "";
       image.width = size;
       image.height = size;
-      image.referrerPolicy = "no-referrer";
+      image.referrerPolicy = imageReferrerPolicy(url);
       image.loading = "lazy";
       image.addEventListener("error", () => image.remove(), { once: true });
       image.src = url.href;
       wrap.append(image);
     }
-    return wrap;
+    if (!options?.interactive) return wrap;
+    const username = validUsername(user?.username);
+    if (!username) return wrap;
+    const trigger = options.nested ? element("span", "avatar-trigger") : element("button", "avatar-trigger");
+    if (options.nested) {
+      trigger.setAttribute("role", "button");
+      trigger.tabIndex = 0;
+    } else {
+      trigger.type = "button";
+    }
+    trigger.dataset.action = "user-card";
+    trigger.dataset.value = username;
+    trigger._readerUser = userCardSeed(user);
+    trigger.setAttribute("aria-haspopup", "dialog");
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.setAttribute("aria-label", `查看 @${username} 的用户面板`);
+    trigger.title = `@${username}`;
+    trigger.append(wrap);
+    return trigger;
   }
 
   function categoryPill(category, interactive = true) {
@@ -342,12 +385,17 @@
     image.width = size;
     image.height = size;
     image.loading = "lazy";
-    image.referrerPolicy = "no-referrer";
+    image.referrerPolicy = imageReferrerPolicy(forum.safeURL(source));
     image.src = source;
     image.addEventListener("error", () => {
       image.replaceWith(element("span", "reaction-name", `:${id}:`));
     }, { once: true });
     return image;
+  }
+
+  function topicReferrer(detail = state.detail) {
+    const source = detail?.data || state.selected;
+    return source?.id ? forum.topicPath(source) : null;
   }
 
   function postByFloor(floor) {
@@ -659,9 +707,15 @@
     wrap.setAttribute("role", "list");
     wrap.setAttribute("aria-label", `表情评论 ${list.length} 条`);
     for (const boost of list) {
-      const chip = add(element("span", "boost"), avatar(boost.user, 24), boostText(boost.cooked));
+      const chip = add(element("span", "boost"), avatar(boost.user, 24, { interactive: true }), boostText(boost.cooked));
       chip.setAttribute("role", "listitem");
-      if (boost.user?.username) chip.setAttribute("title", `@${boost.user.username}`);
+      const username = validUsername(boost.user?.username);
+      if (username) {
+        chip.setAttribute("title", `@${username}`);
+        chip.dataset.action = "user-card";
+        chip.dataset.value = username;
+        chip._readerUser = userCardSeed(boost.user);
+      }
       if (boost.can_delete && Number.isSafeInteger(boost.id)) {
         const remove = button("删除这条表情评论", "delete-boost", {
           className: "boost-delete", iconOnly: true, symbol: "close", value: boost.id
@@ -970,9 +1024,6 @@
             <div class="nav-group view-nav" role="group" aria-label="列表与导航"></div>
           </nav>
           <div class="header-tools">
-            <form id="search-form" role="search">
-              <label class="search-label"><span class="search-icon"></span><input id="query" autocomplete="off" type="search" maxlength="160" placeholder="搜索话题" aria-label="搜索话题"><kbd aria-hidden="true">/</kbd></label>
-            </form>
             <div id="header-actions"></div>
           </div>
         </div>
@@ -1010,7 +1061,6 @@
       siteNavigation
     );
     for (const control of $(".view-nav").children) control.setAttribute("aria-expanded", "false");
-    $(".search-icon").append(icon("search"));
     const themeToggle = button("配色", "menu", { className: "filter-button theme-toggle menu-toggle", symbol: "sun", value: "theme" });
     themeToggle.setAttribute("aria-expanded", "false");
     $("#header-actions").append(themeToggle, button("发帖", "new-topic", { className: "new-topic", symbol: "plus" }));
@@ -1044,13 +1094,6 @@
         if (root) renderListFooter();
       }
     });
-    root.addEventListener("submit", event => {
-      if (event.target.id !== "search-form") return;
-      event.preventDefault();
-      const query = $("#query").value.trim();
-      if (query) switchFeed("search", null, null, query);
-      else if (state.view === "search") switchFeed("latest");
-    });
   }
 
   function renderFilters() {
@@ -1071,7 +1114,6 @@
       bookmarks: "我的收藏", following: "我的关注", search: "搜索结果", posted: "我参与的话题", read: "已读话题"
     }[state.view];
     $("#list-title").textContent = [state.category?.name, state.tag?.name].filter(Boolean).join(" / ") || title;
-    $("#query").value = state.query;
   }
 
   function topicRow(topic) {
@@ -1090,7 +1132,7 @@
     const chips = add(element("span", "chips"), categoryPill(state.categories.get(topic.category_id), false),
       ...(topic.tags || []).slice(0, 3).map(tag => tagPill(tag, false)));
     const author = topic.author;
-    const person = add(element("span", "person"), avatar(author, 18),
+    const person = add(element("span", "person"), avatar(author, 18, { interactive: true, nested: true }),
       element("span", "", author?.username || "原站用户"),
       Number.isInteger(author?.trust_level) ? element("small", "level", "L" + author.trust_level) : null);
     const created = topic.hit?.created_at || topic.last_posted_at || topic.created_at;
@@ -1328,11 +1370,15 @@
 
   function clearTopic() {
     clearInteractionTimers();
+    userCardRequest?.abort();
+    userCardRequest = null;
+    if (state.openMenu?.name === "user-card") closeMenu();
     imagePreview?.close({ restoreFocus: false });
     polls?.destroy();
     polls = null;
     if (state.detail) nativeClient?.cancelReply?.(state.detail.data.id);
     topicRequest?.abort();
+    forum.setReferrer?.(null);
     state.selected = null;
     state.topicBusy = false;
     state.detail = null;
@@ -1361,6 +1407,7 @@
     polls = null;
     if (state.detail) nativeClient?.cancelReply?.(state.detail.data.id);
     topicRequest?.abort();
+    forum.setReferrer?.(null);
     const controller = new AbortController();
     topicRequest = controller;
     state.selected = topic;
@@ -1382,15 +1429,18 @@
       const stream = data.post_stream.stream || [...posts.keys()];
       const sort = initialReplySort(topic.readerPath, data.id ?? topic.id);
       const needsLatestPage = sort === "newest" && !(initialFloor > 1) && stream.some(id => !posts.has(id));
-      state.detail = { data, stream, posts, attempted: new Set(posts.keys()), collapsed: new Set(), expandedLinks: new Set(), controller,
-        pendingFloor: initialFloor || null, moreBusy: false, sort, sortLoadPending: needsLatestPage, retryAt: 0 };
+      state.detail = { data, stream, posts, attempted: new Set(posts.keys()), collapsed: new Set(), expandedLinks: new Set(),
+        loadingFloors: new Set(), attemptedFloors: new Set(), unavailableFloors: new Set(), parentHydrationBusy: false,
+        controller, pendingFloor: initialFloor || null, moreBusy: false, sort, sortLoadPending: needsLatestPage, retryAt: 0 };
+      forum.setReferrer?.(topicReferrer(state.detail));
       resetReplyPager(state.detail);
       rememberTags(data.tags);
       state.challengeCleared = false;
       renderChallengeBanner();
       renderReading();
       if (initialFloor && initialFloor > 1) focusPost(initialFloor, false);
-      else maybeLoadSortedPage();
+      else if (needsLatestPage) maybeLoadSortedPage();
+      else if (missingParentFloors(state.detail).length) void hydrateMissingParents(state.detail).catch(() => {});
     } catch (error) {
       if (controller.signal.aborted) return;
       state.topicError = error.message;
@@ -1500,7 +1550,7 @@
     const name = post.username
       ? anchor(label, "/u/" + encodeURIComponent(post.username), "author-name")
       : element("strong", "author-name", label);
-    return add(element("span", "post-author"), avatar(post, op ? 36 : 24), name,
+    return add(element("span", "post-author"), avatar(post, op ? 36 : 24, { interactive: true }), name,
       op ? element("small", "op-badge", "楼主") : null,
       showLevel && Number.isInteger(post.trust_level) ? element("small", "level", "L" + post.trust_level) : null);
   }
@@ -1730,7 +1780,19 @@
       if (postState === "available") {
         article.append(...postExtras(post), postControls(detail, post));
       }
-      if (placeholder) article.append(anchor(`在原站查看 #${floor}`, forum.topicPath(data, floor), "parent-ref", "out"));
+      if (placeholder) {
+        const loading = !!detail.loadingFloors?.has(floor);
+        const actions = element("div", "placeholder-actions");
+        if (!detail.unavailableFloors?.has(floor)) {
+          const load = button(loading ? `正在加载 #${floor}…` : `加载 #${floor}`, "load-floor", {
+            className: "parent-ref load-floor-button", value: floor, symbol: "refresh"
+          });
+          load.disabled = loading;
+          actions.append(load);
+        }
+        actions.append(anchor(`在原站查看 #${floor}`, forum.topicPath(data, floor), "parent-ref", "out"));
+        article.append(actions);
+      }
       if (!expanded && children.length) article.append(button(`展开 ${children.length} 条直属回复`, "branch", {
         className: "collapsed-children", value: floor, symbol: "down"
       }));
@@ -1818,6 +1880,181 @@
     });
   }
 
+  function missingParentFloors(detail) {
+    if (!detail?.posts) return [];
+    const loadedFloors = new Set();
+    for (const post of detail.posts.values()) {
+      if (Number.isSafeInteger(post?.post_number)) loadedFloors.add(post.post_number);
+    }
+    const missing = new Set();
+    for (const post of detail.posts.values()) {
+      const parent = post?.reply_to_post_number;
+      if (Number.isSafeInteger(parent) && parent > 1 && parent < post.post_number && !loadedFloors.has(parent)) {
+        missing.add(parent);
+      }
+    }
+    return [...missing].sort((a, b) => a - b);
+  }
+
+  function resolveFloorPostId(detail, floor) {
+    const stream = detail?.stream;
+    if (!Array.isArray(stream) || !stream.length || !Number.isSafeInteger(floor) || floor < 1) return null;
+    const highest = detail.data?.highest_post_number;
+    if (Number.isSafeInteger(highest) && highest === stream.length && floor <= stream.length) {
+      return stream[floor - 1];
+    }
+    const streamIndex = new Map();
+    for (let i = 0; i < stream.length; i++) streamIndex.set(stream[i], i);
+    const anchors = [];
+    for (const post of detail.posts?.values() || []) {
+      const index = streamIndex.get(post?.id);
+      if (Number.isSafeInteger(post?.post_number) && Number.isSafeInteger(index)) {
+        anchors.push({ floor: post.post_number, index });
+      }
+    }
+    anchors.sort((a, b) => a.floor - b.floor);
+    let low = null;
+    let high = null;
+    for (const anchorItem of anchors) {
+      if (anchorItem.floor < floor) low = anchorItem;
+      else if (anchorItem.floor > floor) { high = anchorItem; break; }
+    }
+    if (low && high && (high.floor - low.floor) === (high.index - low.index)) {
+      return stream[low.index + (floor - low.floor)] ?? null;
+    }
+    return null;
+  }
+
+  async function hydrateMissingParents(detail) {
+    if (!detail || detail.parentHydrationBusy || state.detail !== detail ||
+        detail.controller?.signal?.aborted || !state.onScreen) return;
+    if (forum.requestQueue?.cooldown?.() > 0 || forum.requestQueue?.activeChallenge?.()) return;
+    const attemptedFloors = detail.attemptedFloors ||= new Set();
+    const loadingFloors = detail.loadingFloors ||= new Set();
+    const unavailableFloors = detail.unavailableFloors ||= new Set();
+    const missing = missingParentFloors(detail).filter(floor => !attemptedFloors.has(floor) && !loadingFloors.has(floor));
+    if (!missing.length) return;
+
+    const resolvable = [];
+    const unresolved = [];
+    for (const floor of missing) {
+      const id = resolveFloorPostId(detail, floor);
+      if (id != null && !detail.posts.has(id) && !detail.attempted?.has(id)) resolvable.push({ floor, id });
+      else if (id == null) unresolved.push(floor);
+    }
+    if (!resolvable.length && (!unresolved.length || typeof forum.postByNumber !== "function")) return;
+
+    detail.parentHydrationBusy = true;
+    let changed = false;
+    try {
+      if (resolvable.length) {
+        const batch = resolvable.slice(0, Math.min(detail.data?.chunk_size || 20, 30));
+        const batchIds = batch.map(item => item.id);
+        for (const item of batch) loadingFloors.add(item.floor);
+        try {
+          const posts = await forum.postsPage(detail.data.id, batchIds, detail.controller.signal, { background: true, priority: 1 });
+          if (detail.controller.signal.aborted || state.detail !== detail) return;
+          for (const id of batchIds) detail.attempted?.add(id);
+          for (const post of posts) {
+            detail.posts.set(post.id, post);
+            changed = true;
+          }
+          const loadedFloors = new Set([...detail.posts.values()].map(post => post.post_number));
+          for (const item of batch) {
+            attemptedFloors.add(item.floor);
+            if (!loadedFloors.has(item.floor)) unavailableFloors.add(item.floor);
+          }
+        } catch (error) {
+          if (error?.challenge) renderChallengeBanner();
+        } finally {
+          for (const item of batch) loadingFloors.delete(item.floor);
+        }
+      }
+
+      if (unresolved.length && typeof forum.postByNumber === "function" &&
+          state.detail === detail && !detail.controller.signal.aborted &&
+          !(forum.requestQueue?.cooldown?.() > 0) && !forum.requestQueue?.activeChallenge?.()) {
+        for (const floor of unresolved.slice(0, 2)) {
+          if (detail.controller.signal.aborted || state.detail !== detail) break;
+          if (forum.requestQueue?.cooldown?.() > 0 || forum.requestQueue?.activeChallenge?.()) break;
+          loadingFloors.add(floor);
+          try {
+            const post = await forum.postByNumber(detail.data.id, floor, detail.controller.signal, { background: true, priority: 1 });
+            if (detail.controller.signal.aborted || state.detail !== detail) break;
+            detail.posts.set(post.id, post);
+            detail.attempted?.add(post.id);
+            attemptedFloors.add(floor);
+            unavailableFloors.delete(floor);
+            changed = true;
+          } catch (error) {
+            if (error?.status === 404) {
+              attemptedFloors.add(floor);
+              unavailableFloors.add(floor);
+            } else {
+              if (error?.challenge) renderChallengeBanner();
+              break;
+            }
+          } finally {
+            loadingFloors.delete(floor);
+          }
+        }
+      }
+    } finally {
+      detail.parentHydrationBusy = false;
+      if (state.detail === detail && (changed || missing.length)) {
+        renderReplies({ preservePosition: true });
+      }
+    }
+  }
+
+  async function loadMissingFloor(floor) {
+    const detail = state.detail;
+    if (!detail || !Number.isSafeInteger(floor) || floor <= 1 || detail.controller?.signal?.aborted) return;
+    if (postByFloor(floor)) return;
+    const loadingFloors = detail.loadingFloors ||= new Set();
+    const attemptedFloors = detail.attemptedFloors ||= new Set();
+    const unavailableFloors = detail.unavailableFloors ||= new Set();
+    if (loadingFloors.has(floor)) return;
+    clearChallengeBeforeRetry();
+    loadingFloors.add(floor);
+    renderReplies({ preservePosition: true });
+    try {
+      const id = resolveFloorPostId(detail, floor);
+      if (id != null && !detail.attempted?.has(id)) {
+        const posts = await forum.postsPage(detail.data.id, [id], detail.controller.signal, { background: false });
+        if (detail.controller.signal.aborted || state.detail !== detail) return;
+        detail.attempted?.add(id);
+        for (const post of posts) detail.posts.set(post.id, post);
+        attemptedFloors.add(floor);
+        if (postByFloor(floor)) unavailableFloors.delete(floor);
+        else {
+          unavailableFloors.add(floor);
+          notify(`原站未返回 #${floor}，该楼层可能已删除或无权查看。`);
+        }
+      } else if (typeof forum.postByNumber === "function") {
+        const post = await forum.postByNumber(detail.data.id, floor, detail.controller.signal, { background: false });
+        if (detail.controller.signal.aborted || state.detail !== detail) return;
+        detail.posts.set(post.id, post);
+        detail.attempted?.add(post.id);
+        attemptedFloors.add(floor);
+        unavailableFloors.delete(floor);
+      }
+    } catch (error) {
+      if (detail.controller.signal.aborted || state.detail !== detail) return;
+      if (error?.status === 404) {
+        attemptedFloors.add(floor);
+        unavailableFloors.add(floor);
+        notify(`原站找不到 #${floor}，该楼层可能已删除或无权查看。`);
+      } else {
+        notify(error.message);
+        pauseForWrite(error, detail);
+      }
+    } finally {
+      loadingFloors.delete(floor);
+      if (state.detail === detail) renderReplies({ preservePosition: true });
+    }
+  }
+
   async function loadReplies({ background = false, preservePosition = false } = {}) {
     const detail = state.detail;
     if (!detail || detail.moreBusy || detail.retryAt > Date.now()) return;
@@ -1867,6 +2104,7 @@
           replyPager?.check();
         }
         maybeLoadSortedPage();
+        if (updated && !detail.sortLoadPending) void hydrateMissingParents(detail).catch(() => {});
       }
     }
   }
@@ -1966,11 +2204,351 @@
     }
   }
 
+  const userCardCache = new Map();
+  const userCardCacheLimit = 60;
+  const userCardCacheTTL = 5 * 60 * 1000;
+  let userCardToken = 0;
+
+  function formatReadTime(seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0) return "";
+    if (seconds < 60) return "< 1 分钟";
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return `${minutes} 分钟`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours} 小时`;
+    const days = Math.floor(hours / 24);
+    return `${days} 天`;
+  }
+
+  function getCachedUserCard(username) {
+    const key = validUsername(username).toLocaleLowerCase();
+    if (!key) return null;
+    const entry = userCardCache.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.cachedAt > userCardCacheTTL) {
+      userCardCache.delete(key);
+      return null;
+    }
+    userCardCache.delete(key);
+    userCardCache.set(key, entry);
+    return entry.card;
+  }
+
+  function setCachedUserCard(username, card) {
+    const key = validUsername(username).toLocaleLowerCase();
+    if (!key || !card) return;
+    userCardCache.delete(key);
+    userCardCache.set(key, { card, cachedAt: Date.now() });
+    while (userCardCache.size > userCardCacheLimit) {
+      const oldest = userCardCache.keys().next().value;
+      if (oldest === undefined) break;
+      userCardCache.delete(oldest);
+    }
+  }
+
+  function parseUserCard(data, fallback = {}) {
+    const raw = data?.user || data?.user_card;
+    if (!raw || typeof raw !== "object") throw new Error("原站未返回有效的用户资料。");
+    const username = validUsername(raw.username) || validUsername(fallback.username);
+    if (!username) throw new Error("原站未返回有效的用户名。");
+    const badgeDefs = new Map();
+    for (const badge of Array.isArray(data?.badges) ? data.badges : []) {
+      if (Number.isSafeInteger(badge?.id)) badgeDefs.set(badge.id, badge);
+    }
+    const userBadges = new Map();
+    for (const item of Array.isArray(data?.user_badges) ? data.user_badges : []) {
+      if (Number.isSafeInteger(item?.id)) userBadges.set(item.id, item);
+    }
+    const resolvedBadges = [];
+    const seenBadges = new Set();
+    const pushBadge = (entry) => {
+      if (!entry || typeof entry !== "object") return;
+      const def = Number.isSafeInteger(entry.badge_id) ? badgeDefs.get(entry.badge_id) : entry;
+      const badge = def && typeof def === "object" ? def : entry;
+      const name = typeof badge.name === "string" ? badge.name.trim() : "";
+      if (!name) return;
+      const key = Number.isSafeInteger(badge.id) ? `id:${badge.id}` : `name:${name}`;
+      if (seenBadges.has(key)) return;
+      seenBadges.add(key);
+      const imageUrl = forum.safeURL(badge.image_url);
+      resolvedBadges.push({
+        id: Number.isSafeInteger(badge.id) ? badge.id : null,
+        name,
+        description: typeof badge.description === "string" ? badge.description.trim() : "",
+        badgeTypeId: [1, 2, 3].includes(Number(badge.badge_type_id)) ? Number(badge.badge_type_id) : 3,
+        imageUrl: imageUrl?.protocol === "https:" ? imageUrl.href : null
+      });
+    };
+    for (const ubId of Array.isArray(raw.featured_user_badge_ids) ? raw.featured_user_badge_ids : []) {
+      const ub = userBadges.get(ubId);
+      if (ub) pushBadge(ub);
+    }
+    if (!resolvedBadges.length) {
+      for (const ub of Array.isArray(data?.user_badges) ? data.user_badges : []) pushBadge(ub);
+      for (const badge of Array.isArray(data?.badges) ? data.badges : []) pushBadge(badge);
+      for (const badge of Array.isArray(raw.badges) ? raw.badges : []) pushBadge(badge);
+    }
+    const bannerURL = forum.safeURL(raw.card_background_upload_url || raw.card_background_url);
+    const websiteURL = forum.safeURL(raw.website);
+    const featured = raw.featured_topic && typeof raw.featured_topic === "object" &&
+      Number.isSafeInteger(raw.featured_topic.id) && typeof raw.featured_topic.title === "string" && raw.featured_topic.title.trim()
+      ? { id: raw.featured_topic.id, title: raw.featured_topic.title.trim(), slug: typeof raw.featured_topic.slug === "string" ? raw.featured_topic.slug : "topic" }
+      : null;
+    const status = raw.status && typeof raw.status === "object" && (raw.status.description || raw.status.emoji)
+      ? {
+          emoji: typeof raw.status.emoji === "string" ? raw.status.emoji.trim() : "",
+          description: typeof raw.status.description === "string" ? raw.status.description.trim() : ""
+        }
+      : null;
+    return {
+      id: Number.isSafeInteger(raw.id) ? raw.id : null,
+      username,
+      name: typeof raw.name === "string" ? raw.name.trim() : "",
+      display_username: typeof raw.display_username === "string" ? raw.display_username.trim() : "",
+      avatar_template: typeof raw.avatar_template === "string" ? raw.avatar_template : fallback.avatar_template || null,
+      title: typeof raw.title === "string" ? raw.title.trim() : "",
+      trust_level: Number.isInteger(raw.trust_level) ? raw.trust_level : fallback.trust_level,
+      admin: raw.admin === true,
+      moderator: raw.moderator === true,
+      bannerUrl: bannerURL?.protocol === "https:" ? bannerURL.href : null,
+      bioHtml: typeof raw.bio_excerpt === "string" && raw.bio_excerpt.trim() ? raw.bio_excerpt
+        : typeof raw.bio_cooked === "string" && raw.bio_cooked.trim() ? raw.bio_cooked : "",
+      location: typeof raw.location === "string" ? raw.location.trim() : "",
+      website: websiteURL && ["https:", "http:"].includes(websiteURL.protocol) ? websiteURL.href : null,
+      websiteName: typeof raw.website_name === "string" ? raw.website_name.trim() : "",
+      featuredTopic: featured,
+      status,
+      createdAt: typeof raw.created_at === "string" ? raw.created_at : null,
+      lastPostedAt: typeof raw.last_posted_at === "string" ? raw.last_posted_at : null,
+      lastSeenAt: typeof raw.last_seen_at === "string" ? raw.last_seen_at : null,
+      timeRead: Number.isFinite(Number(raw.time_read)) && Number(raw.time_read) > 0 ? Number(raw.time_read) : 0,
+      badgeCount: Number.isFinite(Number(raw.badge_count)) ? Number(raw.badge_count) : null,
+      gamificationScore: Number.isFinite(Number(raw.gamification_score)) ? Number(raw.gamification_score) : null,
+      profileHidden: raw.profile_hidden === true,
+      suspendedTill: typeof raw.suspended_till === "string" && raw.suspended_till ? raw.suspended_till : null,
+      silencedTill: typeof raw.silenced_till === "string" && raw.silenced_till ? raw.silenced_till : null,
+      badges: resolvedBadges.slice(0, 3)
+    };
+  }
+
+  function userCardContent(ctx) {
+    const card = ctx.card;
+    const profile = card || ctx.seed || { username: ctx.username };
+    const username = card?.username || profile.username || ctx.username;
+    const profilePath = "/u/" + encodeURIComponent(username);
+    const rootNode = element("div", "user-card");
+    if (card?.bannerUrl) {
+      const banner = element("div", "user-card-banner");
+      const image = element("img");
+      image.alt = "";
+      image.loading = "lazy";
+      image.referrerPolicy = imageReferrerPolicy(forum.safeURL(card.bannerUrl));
+      image.src = card.bannerUrl;
+      image.addEventListener("error", () => banner.remove(), { once: true });
+      banner.append(image);
+      rootNode.append(banner);
+    }
+    const body = element("div", "user-card-body");
+    const avatarLink = anchor("", profilePath, "user-card-avatar-link");
+    avatarLink.setAttribute("aria-label", `查看 @${username} 的个人主页`);
+    avatarLink.replaceChildren(avatar(profile, 56));
+    const displayName = (typeof profile.display_username === "string" && profile.display_username.trim()) ||
+      (typeof profile.name === "string" && profile.name.trim()) || username;
+    const nameRow = add(element("div", "user-card-name-row"),
+      anchor(displayName, profilePath, "user-card-username"),
+      Number.isInteger(profile.trust_level) ? element("small", "level", "L" + profile.trust_level) : null,
+      profile.admin ? element("small", "user-card-role", "管理员")
+        : profile.moderator ? element("small", "user-card-role", "版主") : null);
+    const identity = add(element("div", "user-card-identity"), nameRow);
+    if (displayName !== username) identity.append(element("div", "user-card-handle", `@${username}`));
+    if (profile.title) identity.append(element("div", "user-card-title", profile.title));
+    const closeBtn = button("关闭用户面板", "close-menu", { className: "quiet-icon user-card-close", symbol: "close", iconOnly: true });
+    body.append(add(element("div", "user-card-header"), avatarLink, identity, closeBtn));
+
+    if (card?.status && (card.status.description || card.status.emoji)) {
+      const statusRow = element("div", "user-card-status");
+      if (card.status.emoji) statusRow.append(emojiImage(card.status.emoji, 14, "user-card-status-emoji"));
+      if (card.status.description) statusRow.append(element("span", "user-card-status-text", card.status.description));
+      body.append(statusRow);
+    }
+    if (card?.suspendedTill) body.append(add(element("p", "user-card-notice"), "账号已暂停至 ", date(card.suspendedTill)));
+    else if (card?.silencedTill) body.append(add(element("p", "user-card-notice"), "账号已禁言至 ", date(card.silencedTill)));
+    if (card?.profileHidden) body.append(element("p", "user-card-notice", "该用户已隐藏个人资料"));
+
+    if (card?.bioHtml) {
+      const bio = element("div", "user-card-bio");
+      bio.append(forum.cooked(card.bioHtml));
+      body.append(bio);
+    }
+
+    if (card && (card.location || card.website || card.featuredTopic)) {
+      const details = element("div", "user-card-details");
+      if (card.location) details.append(element("span", "user-card-detail", card.location));
+      if (card.website) {
+        details.append(anchor(card.websiteName || card.website.replace(/^https?:\/\//i, ""), card.website, "user-card-detail user-card-link", "link"));
+      }
+      if (card.featuredTopic) {
+        details.append(anchor(card.featuredTopic.title, forum.topicPath(card.featuredTopic), "user-card-detail user-card-link", "out"));
+      }
+      body.append(details);
+    }
+
+    if (card) {
+      const meta = element("div", "user-card-meta");
+      const addStat = (label, valueNode) => meta.append(add(element("div", "user-card-stat"), element("span", "", label), element("strong", "", valueNode)));
+      if (card.createdAt) addStat("加入", date(card.createdAt, true));
+      if (card.lastPostedAt) addStat("最近发帖", date(card.lastPostedAt, true));
+      if (card.lastSeenAt) addStat("最近在线", date(card.lastSeenAt, true));
+      if (card.timeRead > 0) addStat("阅读", formatReadTime(card.timeRead));
+      if (Number.isFinite(card.gamificationScore)) addStat("积分", number.format(card.gamificationScore));
+      if (Number.isFinite(card.badgeCount)) addStat("徽章", number.format(card.badgeCount));
+      if (meta.childNodes.length) body.append(meta);
+    }
+
+    if (card?.badges?.length) {
+      const badges = element("div", "user-card-badges");
+      for (const badge of card.badges) {
+        const badgeLink = anchor("", `${profilePath}/badges`, "user-card-badge");
+        badgeLink.title = badge.description ? `${badge.name}：${badge.description}` : badge.name;
+        const dot = element("span", `user-card-badge-dot tier-${badge.badgeTypeId}`);
+        if (badge.imageUrl) {
+          const img = element("img", "user-card-badge-icon");
+          img.alt = "";
+          img.width = 14;
+          img.height = 14;
+          img.loading = "lazy";
+          img.referrerPolicy = imageReferrerPolicy(forum.safeURL(badge.imageUrl));
+          img.src = badge.imageUrl;
+          img.addEventListener("error", () => img.replaceWith(dot), { once: true });
+          badgeLink.replaceChildren(img);
+        } else {
+          badgeLink.replaceChildren(dot);
+        }
+        badgeLink.append(element("span", "user-card-badge-name", badge.name));
+        badges.append(badgeLink);
+      }
+      if (Number.isFinite(card.badgeCount) && card.badgeCount > card.badges.length) {
+        badges.append(anchor(`+${card.badgeCount - card.badges.length}`, `${profilePath}/badges`, "user-card-badge user-card-badge-more"));
+      }
+      body.append(badges);
+    }
+
+    if (!card) {
+      if (ctx.loading) {
+        body.append(element("p", "user-card-state", "正在加载用户资料…"));
+      } else if (ctx.error) {
+        body.append(element("p", "user-card-state error", ctx.retryAt ? recoveryMessage(ctx.error, ctx.retryAt) : ctx.error));
+        const actions = element("div", "user-card-actions");
+        if (ctx.challenge) actions.append(anchor("前往原站验证", profilePath, "secondary-button", "out"));
+        actions.append(button(ctx.challenge ? "已完成验证，重试" : "重试", "user-card-retry", {
+          className: ctx.challenge ? "new-topic" : "secondary-button", symbol: "refresh"
+        }));
+        body.append(actions);
+      }
+    }
+
+    const footer = add(element("div", "user-card-footer"),
+      anchor("查看完整主页", profilePath, "secondary-button", "out"),
+      !card?.profileHidden ? anchor("动态", `${profilePath}/activity`, "secondary-button", "list") : null);
+    body.append(footer);
+    rootNode.append(body);
+    return rootNode;
+  }
+
+  function positionMenu(trigger, width) {
+    const menu = $("#menu");
+    if (!menu || !trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    const resolvedWidth = Math.min(width || 298, innerWidth - 24);
+    menu.style.width = resolvedWidth + "px";
+    menu.style.left = Math.max(12, Math.min(rect.left > innerWidth / 2 ? rect.right - resolvedWidth : rect.left, innerWidth - resolvedWidth - 12)) + "px";
+    const spaceBelow = Math.max(0, innerHeight - rect.bottom - 20);
+    const spaceAbove = Math.max(0, rect.top - 20);
+    const measuredHeight = menu.offsetHeight || menu.getBoundingClientRect?.().height || 0;
+    const placeAbove = spaceBelow < Math.min(measuredHeight || 280, 320) && spaceAbove > spaceBelow;
+    if (placeAbove) {
+      const maxHeight = Math.max(160, spaceAbove);
+      const height = Math.min(measuredHeight || maxHeight, maxHeight);
+      menu.style.maxHeight = maxHeight + "px";
+      menu.style.top = Math.max(12, rect.top - height - 8) + "px";
+    } else {
+      menu.style.maxHeight = Math.max(160, spaceBelow) + "px";
+      menu.style.top = rect.bottom + 8 + "px";
+    }
+  }
+
+  async function fetchUserCard(ctx) {
+    userCardRequest?.abort();
+    const controller = new AbortController();
+    userCardRequest = controller;
+    try {
+      const base = `/u/${encodeURIComponent(ctx.username)}/card.json`;
+      const path = Number.isSafeInteger(ctx.topicId) && ctx.topicId > 0 ? `${base}?include_post_count_for=${ctx.topicId}` : base;
+      const data = await forum.request(path, { signal: controller.signal, ...(ctx.referrer ? { referrer: ctx.referrer } : {}) });
+      if (controller.signal.aborted) return;
+      const card = parseUserCard(data, ctx.seed);
+      setCachedUserCard(ctx.username, card);
+      ctx.card = card;
+      ctx.loading = false;
+      ctx.error = null;
+      ctx.challenge = false;
+      ctx.retryAt = 0;
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      ctx.loading = false;
+      ctx.error = error.message || "暂时无法读取用户资料，请重试。";
+      ctx.challenge = !!error.challenge;
+      ctx.retryAt = error.challenge ? 0 : (Number.isFinite(error.retryAt) ? error.retryAt : 0);
+      if (error.challenge) renderChallengeBanner();
+    } finally {
+      if (userCardRequest === controller) userCardRequest = null;
+      if (!controller.signal.aborted && state.openMenu?.name === "user-card" && state.openMenu.context === ctx) {
+        const menu = $("#menu");
+        if (menu) {
+          menu.replaceChildren(userCardContent(ctx));
+          if (state.openMenu.trigger?.isConnected) positionMenu(state.openMenu.trigger, 340);
+        }
+      }
+    }
+  }
+
+  function openUserCard(trigger, username, seed = null, { force = false, inTopic = false } = {}) {
+    const clean = validUsername(username);
+    if (!trigger || !clean) return;
+    if (!force && state.openMenu?.name === "user-card" && state.openMenu.trigger === trigger) {
+      closeMenu();
+      return;
+    }
+    const cached = force ? null : getCachedUserCard(clean);
+    const topicId = inTopic && Number.isSafeInteger(state.detail?.data?.id) ? state.detail.data.id : null;
+    const ctx = {
+      token: ++userCardToken,
+      username: clean,
+      seed: seed || userCardSeed({ username: clean }),
+      topicId,
+      referrer: inTopic ? topicReferrer() : null,
+      card: cached,
+      loading: !cached,
+      error: null,
+      challenge: false,
+      retryAt: 0,
+      width: 340
+    };
+    openMenu("user-card", trigger, ctx);
+    if (!cached) void fetchUserCard(ctx);
+  }
+
   function closeMenu(restore = false) {
     if (!state.openMenu) return;
+    userCardRequest?.abort();
+    userCardRequest = null;
     const trigger = state.openMenu.trigger;
     trigger.setAttribute("aria-expanded", "false");
-    $("#menu").hidden = true;
+    const menu = $("#menu");
+    if (menu) {
+      menu.hidden = true;
+      delete menu.dataset.menu;
+    }
     state.openMenu = null;
     if (restore && trigger.isConnected) trigger.focus();
   }
@@ -2096,6 +2674,11 @@
       if (!post) return;
       menu.append(boostComposer(post));
     }
+    if (name === "user-card") {
+      const ctx = state.openMenu?.context;
+      if (!ctx) return;
+      menu.append(userCardContent(ctx));
+    }
   }
 
   function openMenu(name, trigger, context = null) {
@@ -2107,13 +2690,12 @@
     trigger.setAttribute("aria-expanded", "true");
     populateMenu(name);
     const menu = $("#menu");
-    const { left, right, bottom } = trigger.getBoundingClientRect();
+    menu.dataset.menu = name;
     const width = Math.min(context?.width || 298, innerWidth - 24);
     menu.style.width = width + "px";
-    menu.style.left = Math.max(12, Math.min(left > innerWidth / 2 ? right - width : left, innerWidth - width - 12)) + "px";
-    menu.style.top = bottom + 8 + "px";
-    menu.style.maxHeight = Math.max(160, innerHeight - bottom - 20) + "px";
+    menu.style.maxHeight = Math.max(160, innerHeight - 24) + "px";
     menu.hidden = false;
+    positionMenu(trigger, width);
     const focusable = menu.querySelector("input") || menu.querySelector("[contenteditable]") || menu.querySelector("button") || menu.querySelector("a");
     if (context?.focus !== false) {
       focusable?.focus({ preventScroll: true });
@@ -2209,6 +2791,12 @@
     const action = control?.dataset.action;
     const value = control?.dataset.value;
     if (control?.disabled || control?.getAttribute("aria-disabled") === "true") return;
+    const inlineLink = action === "user-card" && control.classList.contains("boost") ? event.target.closest?.("a") : null;
+    if (inlineLink && (inlineLink.href || inlineLink.getAttribute?.("href"))) {
+      closeMenu();
+      closeSidebar();
+      return;
+    }
     if (["react", "boost-compose"].includes(action)) {
       clearTimeout(interactionHoverTimer);
       clearTimeout(interactionCloseTimer);
@@ -2218,7 +2806,7 @@
       event.preventDefault?.();
       return;
     }
-    if (!inMenu && !["menu", "close-menu", "boost-compose"].includes(action)) closeMenu();
+    if (!inMenu && !["menu", "close-menu", "boost-compose", "user-card"].includes(action)) closeMenu();
     if (action !== "sidebar") closeSidebar();
     if (!control) return;
     switch (action) {
@@ -2274,6 +2862,7 @@
         if (state.selected) selectTopic(state.selected, true, null, { force: true });
         break;
       case "more-posts": clearChallengeBeforeRetry(); replyPager?.resume(); loadReplies().catch(() => {}); break;
+      case "load-floor": void loadMissingFloor(Number(value)); break;
       case "bookmark": changeBookmark(); break;
       case "level": closeMenu(true); changeLevel(Number(value)); break;
       case "jump": focusPost(Number(value)); break;
@@ -2319,6 +2908,28 @@
       }
       case "boost-cancel": closeMenu(true); break;
       case "delete-boost": void deleteBoost(Number(value)); break;
+      case "user-card": {
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button > 0) return;
+        event.preventDefault?.();
+        clearInteractionTimers();
+        const trigger = control.classList.contains("boost") ? (control.querySelector(".avatar-trigger") || control) : control;
+        openUserCard(trigger, value, trigger._readerUser || control._readerUser, { inTopic: Boolean(control.closest?.("#reading")) });
+        break;
+      }
+      case "user-card-retry": {
+        if (state.openMenu?.name === "user-card" && state.openMenu.context) {
+          clearChallengeBeforeRetry();
+          const ctx = state.openMenu.context;
+          Object.assign(ctx, { loading: true, error: null, challenge: false, retryAt: 0, token: ++userCardToken });
+          const menu = $("#menu");
+          if (menu) {
+            menu.replaceChildren(userCardContent(ctx));
+            if (state.openMenu.trigger?.isConnected) positionMenu(state.openMenu.trigger, 340);
+          }
+          void fetchUserCard(ctx);
+        }
+        break;
+      }
       case "branch": {
         const floor = Number(value);
         const collapsed = state.detail.collapsed;
@@ -2352,18 +2963,23 @@
         return;
       }
     }
+    if ((event.key === "Enter" || event.key === " ") && !event.defaultPrevented && !event.isComposing &&
+        !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+      const control = event.target.closest?.('[data-action="user-card"]');
+      if (state.onScreen && control && root.contains(control) && control.getAttribute?.("role") === "button") {
+        event.preventDefault();
+        event.stopPropagation();
+        clearInteractionTimers();
+        openUserCard(control, control.dataset.value, control._readerUser, { inTopic: Boolean(control.closest?.("#reading")) });
+        return;
+      }
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       if (state.openMenu) closeMenu(true);
       else if (state.sidebarMenu) closeSidebar(true);
-      else if (event.target.id === "query" && event.target.value) event.target.value = "";
       else hideReader();
-      return;
-    }
-    if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.target.matches("input, textarea, [contenteditable]")) {
-      event.preventDefault();
-      $("#query").focus();
     }
   }
 
@@ -2386,6 +3002,7 @@
       if (controller.signal.aborted) return;
       state.nativeContext = context;
       state.user = context.user || null;
+      forum.setLoggedIn?.(!!state.user);
       state.categories = new Map((context.categories || []).map(category => [category.id, category]));
       rememberTags(context.tags);
       render();
@@ -2394,7 +3011,12 @@
       // A bounded fallback for Discourse versions without a compatible owner;
       // it is never retried on a timer and is canceled on leaving home.
       await Promise.allSettled([
-        forum.account({ signal: controller.signal, background: true }).then(user => { if (!controller.signal.aborted) state.user = user; }),
+        forum.account({ signal: controller.signal, background: true }).then(user => {
+          if (!controller.signal.aborted) {
+            state.user = user;
+            forum.setLoggedIn?.(!!user);
+          }
+        }),
         forum.request("/site.json", { signal: controller.signal, priority: 1, background: true }).then(site => {
           if (controller.signal.aborted) return;
           state.categories = new Map((site.categories || []).map(category => [category.id, category]));
@@ -2456,6 +3078,9 @@
 
   function hideReader(restore = true, preserveMode = false) {
     clearInteractionTimers();
+    userCardRequest?.abort();
+    userCardRequest = null;
+    forum.setReferrer?.(null);
     imagePreview?.close({ restoreFocus: false });
     if (!preserveMode) readerMode = false;
     pendingOpen = false;

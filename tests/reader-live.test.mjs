@@ -78,18 +78,18 @@ class Node {
 const post = (floor, extra = {}) => ({ id: 100 + floor, topic_id: 123, post_number: floor, username: `user${floor}`,
   cooked: `<p>body${floor}</p>`, created_at: "2026-11-18T01:00:00Z", ...extra });
 function fixture({ posts = [post(1), post(2)], user = { id: 7 }, data: changes = {}, reply, nativeContext,
-  url = "https://linux.do/", page, topicResponse, records = [], preloaded, changeResponse } = {}) {
+  url = "https://linux.do/", page, byNumber, topicResponse, records = [], preloaded, changeResponse } = {}) {
   const root = new Node("root"); root._connected = true;
   const shell = new Node("div", "shell"), toolbar = new Node(), actions = new Node(), reading = new Node(), scroll = new Node(), challengeBanner = new Node("div", "challenge-banner");
   actions.id = "reading-actions"; reading.id = "reading"; scroll.id = "read-scroll";
   challengeBanner.id = "challenge-banner"; challengeBanner.hidden = true;
   toolbar.append(actions); scroll.append(reading); shell.append(challengeBanner, toolbar, scroll); root.append(shell);
-  const menu = new Node(); menu.id = "menu"; root.append(menu);
+  const menu = new Node(); menu.id = "menu"; menu.hidden = true; root.append(menu);
   const data = { id: 123, title: "Title", slug: "topic", posts_count: posts.length, chunk_size: 20,
     draft_key: "topic_123", draft_sequence: 4, tags: [], details: { can_create_post: true, notification_level: 1 }, ...changes };
   const detail = { data, posts: new Map(posts.map(value => [value.id, value])), stream: posts.map(value => value.id),
     attempted: new Set(posts.map(value => value.id)), collapsed: new Set(), sort: "oldest", controller: new AbortController(), retryAt: 0 };
-  const calls = { reply: [], cancelledReplies: [], requests: [], pages: [], cooked: [], context: 0, notifications: [], deferred: [], deferredInfo: [], notedChallenges: [], clearedChallenges: 0, changes: [] };
+  const calls = { reply: [], cancelledReplies: [], requests: [], pages: [], byNumber: [], cooked: [], context: 0, notifications: [], deferred: [], deferredInfo: [], notedChallenges: [], clearedChallenges: 0, changes: [] };
   let cooling = 0, challengeState = null;
   const bridge = {
     async reply(...args) { calls.reply.push(plain(args)); return reply ? reply(...args) : { opened: true }; },
@@ -100,7 +100,7 @@ function fixture({ posts = [post(1), post(2)], user = { id: 7 }, data: changes =
   const forum = {
     safeURL(value) { if (typeof value !== "string" || !value) return null; return new URL(value, "https://linux.do"); },
     dateLabel: value => value || "", topicPath: (topic, floor) => `/t/topic/${topic.id}${floor ? `/${floor}` : ""}`,
-    tagInfo: tag => typeof tag === "string" ? { name: tag, slug: tag } : tag,
+    tagInfo: tag => typeof tag === "string" ? { name: tag, slug: tag } : { ...tag, name: tag.name || tag.text, slug: tag.slug || tag.name || tag.text },
     cooked(value) { calls.cooked.push(value); const node = new Node("div", "cooked"); node.textContent = value; return node; },
     async request(path, options) {
       calls.requests.push({ path, options });
@@ -109,6 +109,10 @@ function fixture({ posts = [post(1), post(2)], user = { id: 7 }, data: changes =
       return { ...data, id: requestedId, post_stream: { stream: [...detail.stream], posts } };
     },
     async postsPage(topicId, ids, signal, options) { calls.pages.push({ topicId, ids: [...ids], signal, options }); return page ? page(ids, signal) : ids.map(id => post(id - 100)); },
+    async postByNumber(topicId, floor, signal, options) {
+      calls.byNumber.push({ topicId, floor, signal, options });
+      return byNumber ? byNumber(topicId, floor, signal, options) : post(floor);
+    },
     async change(path, method, body, options) {
       calls.changes.push({ path, method, body: body === undefined ? null : plain(body), options });
       if (typeof changeResponse === "function") return changeResponse(path, method, body);
@@ -141,14 +145,15 @@ function fixture({ posts = [post(1), post(2)], user = { id: 7 }, data: changes =
     state.rows = [__detail.data];
     updateSteps = renderList = renderFilters = closeMenu = closeSidebar = sizeReader = resetReplyPager = scheduleRecovery = () => {};
     notify = message => __calls.notifications.push(message);
-    globalThis.readerTest = { state, renderReading, renderReplies, renderReplyFooter, replyTo, clicked,
+    globalThis.readerTest = { state, renderReading, renderReplies, renderReplyFooter, replyTo, clicked, keydown,
       pendingPostIds, loadReplies, changeReplySort, maybeLoadSortedPage, loadContext, clearTopic, selectTopic, canReply, populateMenu,
-      openMenu, toggleReaction, submitBoost, deleteBoost, postByFloor, boostStats, renderChallengeBanner, challengeTargetPath, retryAfterChallenge };
+      openMenu, toggleReaction, submitBoost, deleteBoost, postByFloor, boostStats, renderChallengeBanner, challengeTargetPath, retryAfterChallenge,
+      missingParentFloors, resolveFloorPostId, hydrateMissingParents, loadMissingFloor };
     const requestedAtStart = false;
   `);
   vm.runInContext(script, context);
   const api = context.readerTest;
-  return { api, calls, detail, root, scroll, actions, location, document,
+  return { api, calls, detail, root, scroll, actions, location, document, storage,
     cooldown: delay => { cooling = delay; },
     challenge: info => { challengeState = info; },
     render: () => api.renderReading(),
@@ -981,4 +986,96 @@ test("diagnostic menu marks challenge records and write challenge pauses without
   assert.equal(f.root.querySelector("#challenge-banner").hidden, false);
   f.api.retryAfterChallenge();
   assert.equal(f.calls.reply.length, 1, "retrying after challenge never replays a write");
+});
+
+test("resolveFloorPostId maps exact stream ids and refuses to guess across deletion gaps", () => {
+  const f = fixture({ posts: [post(1), post(10), post(11), post(20)] });
+  // Case 1: no deletions anywhere (highest_post_number === stream.length).
+  f.detail.data.highest_post_number = 30;
+  f.detail.stream = Array.from({ length: 30 }, (_, index) => 101 + index);
+  assert.equal(f.api.resolveFloorPostId(f.detail, 22), 122);
+
+  // Case 2: deletion exists earlier (#5 deleted), but [10, 20] has no gap (index 8..18 -> diff 10 === 20-10).
+  f.detail.data.highest_post_number = 30;
+  f.detail.stream = Array.from({ length: 30 }, (_, index) => 101 + index).filter(id => id !== 105);
+  assert.equal(f.api.resolveFloorPostId(f.detail, 15), 115);
+
+  // Case 3: deletion gap lies inside [11, 20] (#14 deleted -> index diff 8 != floor diff 9).
+  f.detail.stream = Array.from({ length: 30 }, (_, index) => 101 + index).filter(id => id !== 114);
+  assert.equal(f.api.resolveFloorPostId(f.detail, 15), null);
+});
+
+test("newest tail page automatically hydrates unloaded missing-parent floors in one batch", async () => {
+  const initialPosts = Array.from({ length: 20 }, (_, i) => orderedPost(i + 1));
+  const stream = Array.from({ length: 55 }, (_, i) => 101 + i);
+  const f = fixture({
+    posts: initialPosts,
+    data: { chunk_size: 20, posts_count: 55, highest_post_number: 55 },
+    page: ids => ids.map(id => {
+      const floor = id - 100;
+      if (floor === 40) return { ...orderedPost(40), reply_to_post_number: 22 };
+      if (floor === 41) return { ...orderedPost(41), reply_to_post_number: 28 };
+      if (floor === 22) return { ...orderedPost(22), username: "mipawn", cooked: "<p>my 22nd reply</p>" };
+      if (floor === 28) return { ...orderedPost(28), username: "other", cooked: "<p>28th reply</p>" };
+      return orderedPost(floor);
+    })
+  });
+  f.detail.stream = stream;
+  f.render();
+
+  f.api.changeReplySort("newest");
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  assert.equal(f.calls.pages.length, 2, "one tail page + one batched hydration for missing parents");
+  assert.deepEqual(plain(f.calls.pages[1].ids.slice().sort((a, b) => a - b)), [122, 128]);
+  assert.equal(f.calls.pages[1].options.background, true);
+  assert.equal(f.detail.posts.get(122).username, "mipawn");
+  assert.equal(f.root.querySelector('[data-post-number="22"] .author-name').textContent, "mipawn");
+  assert.equal(f.root.querySelector('[data-post-number="22"] .post-content').textContent, "<p>my 22nd reply</p>");
+  assert.equal(f.root.querySelectorAll('[data-action="load-floor"]').length, 0);
+});
+
+test("deletion-gap missing parents hydrate via postByNumber and manual load-floor handles 404 honestly", async () => {
+  const stream = Array.from({ length: 12 }, (_, i) => 101 + i).filter(id => id !== 103); // #3 deleted
+  const f = fixture({
+    posts: [post(1), post(2), post(10, { reply_to_post_number: 5 }), post(11, { reply_to_post_number: 6 })],
+    data: { highest_post_number: 12, chunk_size: 20 },
+    byNumber: (_topicId, floor) => {
+      if (floor === 5) return post(5, { username: "restored5", cooked: "<p>found 5</p>" });
+      const err = new Error("原站找不到此内容");
+      err.status = 404;
+      throw err;
+    }
+  });
+  f.detail.stream = stream;
+  f.render();
+  assert.ok(f.root.querySelector('[data-action="load-floor"][data-value="5"]'));
+
+  await f.api.hydrateMissingParents(f.detail);
+  assert.deepEqual(f.calls.byNumber.map(c => c.floor), [5, 6]);
+  assert.equal(f.root.querySelector('[data-post-number="5"] .post-content').textContent, "<p>found 5</p>");
+  // #6 returned 404 -> marked unavailable, no retry button, honest non-deletion placeholder stays.
+  assert.equal(f.root.querySelector('[data-action="load-floor"][data-value="6"]'), null);
+  assert.match(f.root.querySelector('#reply-6 .post-content').textContent, /无法判断是否已删除/);
+
+  // Manual load-floor button works on click when an earlier load failed transiently.
+  const manual = fixture({
+    posts: [post(1), post(10, { reply_to_post_number: 4 })],
+    data: { highest_post_number: 10 },
+    byNumber: (_topicId, floor) => post(floor, { cooked: "<p>manual 4</p>" })
+  });
+  manual.detail.stream = Array.from({ length: 10 }, (_, i) => 101 + i).filter(id => id !== 103);
+  manual.render();
+  const btn = manual.root.querySelector('[data-action="load-floor"][data-value="4"]');
+  assert.ok(btn);
+  manual.api.clicked({ target: btn });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(manual.root.querySelector('[data-post-number="4"] .post-content').textContent, "<p>manual 4</p>");
+});
+
+test("reader omits duplicate search box and leaves slash key for native site search", () => {
+  const reader = source("reader.js");
+  assert.doesNotMatch(reader, /id="search-form"|id="query"|id="search-dropdown"/);
+  const f = fixture();
+  assert.doesNotThrow(() => f.api.keydown({ target: f.root, key: "/", preventDefault() {}, stopPropagation() {} }));
 });
