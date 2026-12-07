@@ -85,11 +85,12 @@ function fixture({ posts = [post(1), post(2)], user = { id: 7 }, data: changes =
   challengeBanner.id = "challenge-banner"; challengeBanner.hidden = true;
   toolbar.append(actions); scroll.append(reading); shell.append(challengeBanner, toolbar, scroll); root.append(shell);
   const menu = new Node(); menu.id = "menu"; menu.hidden = true; root.append(menu);
+  const quoteBar = new Node("div", "quote-bar"); quoteBar.id = "quote-bar"; quoteBar.hidden = true; root.append(quoteBar);
   const data = { id: 123, title: "Title", slug: "topic", posts_count: posts.length, chunk_size: 20,
     draft_key: "topic_123", draft_sequence: 4, tags: [], details: { can_create_post: true, notification_level: 1 }, ...changes };
   const detail = { data, posts: new Map(posts.map(value => [value.id, value])), stream: posts.map(value => value.id),
     attempted: new Set(posts.map(value => value.id)), collapsed: new Set(), sort: "oldest", controller: new AbortController(), retryAt: 0 };
-  const calls = { reply: [], cancelledReplies: [], requests: [], pages: [], byNumber: [], cooked: [], context: 0, notifications: [], deferred: [], deferredInfo: [], notedChallenges: [], clearedChallenges: 0, changes: [] };
+  const calls = { reply: [], cancelledReplies: [], requests: [], pages: [], byNumber: [], cooked: [], context: 0, notifications: [], deferred: [], deferredInfo: [], notedChallenges: [], clearedChallenges: 0, changes: [], copied: [] };
   let cooling = 0, challengeState = null;
   const bridge = {
     async reply(...args) { calls.reply.push(plain(args)); return reply ? reply(...args) : { opened: true }; },
@@ -130,11 +131,13 @@ function fixture({ posts = [post(1), post(2)], user = { id: 7 }, data: changes =
   const preloadedNode = preloaded ? Object.assign(new Node("script"), { textContent: JSON.stringify(preloaded) }) : null;
   const document = { readyState: "loading", hidden: false, activeElement: null, createElement: tag => new Node(tag), addEventListener() {},
     getElementById: id => id === "data-preloaded" ? preloadedNode : null };
-  const window = { location, addEventListener() {}, removeEventListener() {} };
+  const window = { location, addEventListener() {}, removeEventListener() {}, getSelection: () => currentSelection };
+  let currentSelection = null;
+  const navigator = { clipboard: { async writeText(text) { calls.copied.push(text); } } };
   const storage = new Map();
   const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)) };
   const context = vm.createContext({ URL, URLSearchParams, Intl, AbortController, DOMException, setTimeout, clearTimeout, Node, Element: Node,
-    document, window, location, localStorage, innerWidth: 1440, innerHeight: 900, performance: { now: () => 0 }, LDForum: forum,
+    document, window, navigator, location, localStorage, innerWidth: 1440, innerHeight: 900, performance: { now: () => 0 }, LDForum: forum,
     __root: root, __detail: detail, __bridge: bridge, __calls: calls, __user: user });
   vm.runInContext(source("navigation.js"), context);
   vm.runInContext(source("discussions.js"), context);
@@ -148,12 +151,14 @@ function fixture({ posts = [post(1), post(2)], user = { id: 7 }, data: changes =
     globalThis.readerTest = { state, renderReading, renderReplies, renderReplyFooter, replyTo, clicked, keydown,
       pendingPostIds, loadReplies, changeReplySort, maybeLoadSortedPage, loadContext, clearTopic, selectTopic, canReply, populateMenu,
       openMenu, toggleReaction, submitBoost, deleteBoost, postByFloor, boostStats, renderChallengeBanner, challengeTargetPath, retryAfterChallenge,
-      missingParentFloors, resolveFloorPostId, hydrateMissingParents, loadMissingFloor };
+      missingParentFloors, resolveFloorPostId, hydrateMissingParents, loadMissingFloor,
+      updateQuoteBar, hideQuoteBar, resolveSelectionQuote, formatQuoteMarkdown };
     const requestedAtStart = false;
   `);
   vm.runInContext(script, context);
   const api = context.readerTest;
-  return { api, calls, detail, root, scroll, actions, location, document, storage,
+  return { api, calls, detail, root, scroll, actions, location, document, storage, quoteBar,
+    setSelection(range) { currentSelection = range ? { rangeCount: 1, getRangeAt: () => range, removeAllRanges() { currentSelection = null; } } : null; },
     cooldown: delay => { cooling = delay; },
     challenge: info => { challengeState = info; },
     render: () => api.renderReading(),
@@ -168,6 +173,7 @@ test("actual reader render wires topic and available floor replies without leaki
   assert.equal(f.calls.reply.length, 2);
   const [topic, target] = f.calls.reply[0];
   assert.equal(topic.id, 123); assert.equal(topic.draft_key, "topic_123"); assert.equal(topic.draft_sequence, 4);
+  assert.deepEqual(topic.post_stream, { stream: [101, 102], posts: [] });
   assert.equal(target.id, 102); assert.equal(target.post_number, 2);
   assert.equal(target.user_id, 8); assert.equal(target.post_type, 1);
   assert.equal(target.cooked, undefined); assert.equal(target.raw, undefined);
@@ -1078,4 +1084,99 @@ test("reader omits duplicate search box and leaves slash key for native site sea
   assert.doesNotMatch(reader, /id="search-form"|id="query"|id="search-dropdown"/);
   const f = fixture();
   assert.doesNotThrow(() => f.api.keydown({ target: f.root, key: "/", preventDefault() {}, stopPropagation() {} }));
+});
+
+test("selection quote bar supports reply quote, nested attribution, copy quote, Q shortcut and Esc dismissal", async () => {
+  const f = fixture({
+    posts: [
+      post(1, { username: "op_user" }),
+      post(2, { username: "bob", cooked: "<p>hello</p>" }),
+      post(3, { username: "carol", reply_to_post_number: 9 })
+    ]
+  });
+  f.render();
+
+  const floor2Content = f.root.querySelector('[data-post-number="2"] .post-content');
+  const p = new Node("p");
+  p._text = "hello world";
+  floor2Content.replaceChildren(p);
+
+  const range = (start, end, text, rect = { top: 200, bottom: 220, left: 100, right: 240, width: 140, height: 20 }, fragment = null) => ({
+    collapsed: false,
+    startContainer: start,
+    endContainer: end,
+    getBoundingClientRect: () => rect,
+    cloneContents: () => fragment,
+    toString: () => text
+  });
+
+  // Selecting inside available floor 2 opens quote bar with both reply and copy actions.
+  f.setSelection(range(p, p, "hello"));
+  f.api.updateQuoteBar();
+  assert.equal(f.quoteBar.hidden, false);
+  const replyBtn = f.quoteBar.querySelector('[data-action="quote-reply"]');
+  const copyBtn = f.quoteBar.querySelector('[data-action="quote-copy"]');
+  assert.ok(replyBtn);
+  assert.ok(copyBtn);
+
+  // Clicking "引用" forwards quote payload and clears selection/bar.
+  f.api.clicked({ target: replyBtn, preventDefault() {} });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(f.quoteBar.hidden, true);
+  assert.equal(f.calls.reply.length, 1);
+  assert.equal(f.calls.reply[0][1].post_number, 2);
+  assert.deepEqual(f.calls.reply[0][2], { text: "hello" });
+
+  // Selecting inside nested aside.ld-quote preserves inner author/post/topic attribution.
+  const nested = new Node("aside", "ld-quote");
+  nested.dataset.ldQuoteUsername = "orig_author";
+  nested.dataset.ldQuotePost = "8";
+  nested.dataset.ldQuoteTopic = "999";
+  const nestedP = new Node("p");
+  nestedP._text = "inner sentence";
+  nested.append(nestedP);
+  floor2Content.append(nested);
+
+  f.setSelection(range(nestedP, nestedP, "inner sentence"));
+  f.api.updateQuoteBar();
+  f.api.clicked({ target: f.quoteBar.querySelector('[data-action="quote-copy"]'), preventDefault() {} });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(f.calls.copied[0], '[quote="orig_author, post:8, topic:999"]\ninner sentence\n[/quote]\n\n');
+  assert.match(f.calls.notifications.at(-1), /已复制引用/);
+
+  // Shortcut Q quotes active selection; Escape dismisses quote bar without hiding reader.
+  f.setSelection(range(p, p, "hello world"));
+  f.api.updateQuoteBar();
+  const esc = { target: f.root, key: "Escape", preventDefault() { this.defaultPrevented = true; }, stopPropagation() {} };
+  f.api.keydown(esc);
+  assert.equal(esc.defaultPrevented, true);
+  assert.equal(f.quoteBar.hidden, true);
+  assert.equal(f.api.state.onScreen, true);
+
+  f.setSelection(range(p, p, "hello"));
+  f.api.updateQuoteBar();
+  const qEvent = { target: f.root, key: "q", preventDefault() { this.defaultPrevented = true; }, stopPropagation() {} };
+  f.api.keydown(qEvent);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(qEvent.defaultPrevented, true);
+  assert.equal(f.calls.reply.length, 2);
+  assert.deepEqual(f.calls.reply[1][2], { text: "hello" });
+
+  // Cross-post selection or missing-parent placeholder selection does not open quote bar.
+  const floor1Content = f.root.querySelector('[data-post-number="1"] .post-content');
+  const placeholderContent = f.root.querySelector('#reply-9 .post-content');
+  f.setSelection(range(floor1Content, floor2Content, "cross"));
+  f.api.updateQuoteBar();
+  assert.equal(f.quoteBar.hidden, true);
+  f.setSelection(range(placeholderContent, placeholderContent, "placeholder"));
+  f.api.updateQuoteBar();
+  assert.equal(f.quoteBar.hidden, true);
+
+  // Unreplyable topic hides "引用" button while keeping "复制引用".
+  f.detail.data.details.can_create_post = false;
+  f.setSelection(range(p, p, "hello"));
+  f.api.updateQuoteBar();
+  assert.equal(f.quoteBar.hidden, false);
+  assert.equal(f.quoteBar.querySelector('[data-action="quote-reply"]'), null);
+  assert.ok(f.quoteBar.querySelector('[data-action="quote-copy"]'));
 });

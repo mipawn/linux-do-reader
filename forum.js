@@ -661,6 +661,19 @@
       }
       const target = document.createElement(source.tagName.toLowerCase());
       if (source.title) target.title = source.title;
+      if (source.matches("aside.quote")) {
+        target.className = "ld-quote";
+        const username = typeof source.getAttribute("data-username") === "string" ? source.getAttribute("data-username").trim() : "";
+        if (username && username.length <= 120 && !/[\s"\]/?#\u0000-\u001f\u007f]/.test(username)) {
+          target.dataset.ldQuoteUsername = username;
+        }
+        const postNumber = Number(source.getAttribute("data-post"));
+        if (Number.isSafeInteger(postNumber) && postNumber > 0) target.dataset.ldQuotePost = String(postNumber);
+        const topicId = Number(source.getAttribute("data-topic"));
+        if (Number.isSafeInteger(topicId) && topicId > 0) target.dataset.ldQuoteTopic = String(topicId);
+      } else if (source.classList?.contains("title") && source.parentElement?.matches?.("aside.quote")) {
+        target.className = "ld-quote-title";
+      }
       if (source.matches("a")) {
         const href = safeURL(source.getAttribute("href"));
         if (href) target.href = href.href;

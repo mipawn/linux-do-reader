@@ -66,10 +66,22 @@ test("closing the client cancels pending native replies without publishing or re
   await assert.rejects(promise, error => error.name === "AbortError");
   assert.equal(f.sent.length, 2);
   assert.equal(f.sent[0].message.action, "reply");
+  assert.equal(f.sent[0].message.payload.quote, undefined);
   assert.equal(f.sent[1].message.action, "dispose");
   assert.equal(client.pending.size, 0);
   client.cancelReply(123);
   assert.equal(f.sent.length, 2);
+});
+
+test("reply forwards optional quote payload without altering standard 2-arg replies", async () => {
+  const f = windowFixture(), client = new NativeClient({ window: f.target });
+  const quote = { text: "quoted line", full: true };
+  const p = client.reply({ id: 123 }, { id: 102, post_number: 2 }, quote);
+  assert.equal(f.sent[0].message.action, "reply");
+  assert.deepEqual(JSON.parse(JSON.stringify(f.sent[0].message.payload.quote)), quote);
+  f.response(f.sent[0].message, { opened: true });
+  assert.deepEqual(await p, { opened: true });
+  client.close();
 });
 
 test("native client contains no live polling, TopicSession, MessageBus subscription, presence write, or read tracking", () => {

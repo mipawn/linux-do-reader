@@ -769,6 +769,25 @@ test("keyboard +/−/0 zoom and reset without stealing modified browser shortcut
   assert.deepEqual(transform(f), { x: 0, y: 0, scale: 1 });
 });
 
+test("cooked sanitizes aside.quote metadata into validated ld-quote attributes", () => {
+  const f = fixture();
+  const fragment = f.context.LDForum.cooked(
+    '<aside class="quote" data-username="alice" data-post="12" data-topic="456" data-evil="1" onclick="bad()"><div class="title">alice:</div><blockquote><p>quoted body</p></blockquote></aside>' +
+    '<aside class="quote" data-username="bad user" data-post="-3" data-topic="abc"><blockquote><p>invalid attrs</p></blockquote></aside>'
+  );
+  const quotes = fragment.querySelectorAll("aside.ld-quote");
+  assert.equal(quotes.length, 2);
+  assert.equal(quotes[0].dataset.ldQuoteUsername, "alice");
+  assert.equal(quotes[0].dataset.ldQuotePost, "12");
+  assert.equal(quotes[0].dataset.ldQuoteTopic, "456");
+  assert.equal(quotes[0].hasAttribute("data-evil"), false);
+  assert.equal(quotes[0].hasAttribute("onclick"), false);
+  assert.equal(quotes[0].querySelector(".ld-quote-title").textContent, "alice:");
+  assert.equal(quotes[1].dataset.ldQuoteUsername, undefined);
+  assert.equal(quotes[1].dataset.ldQuotePost, undefined);
+  assert.equal(quotes[1].dataset.ldQuoteTopic, undefined);
+});
+
 test("CSS contains modal containment and image sizing without site-global selectors", () => {
   assert.match(css, /\.ld-image-preview::backdrop/);
   assert.match(css, /overscroll-behavior:\s*contain/);

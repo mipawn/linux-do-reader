@@ -84,7 +84,7 @@ function fixture(options = {}) {
       if (options.cancelOpen) return;
       this.skipJumpOnSave = opts.skipJumpOnSave;
       this.model = new Record({ ...opts.draft, topic: opts.topic, post: opts.post, action: opts.draft?.action || opts.action, draftKey: opts.draftKey,
-        draftSequence: opts.draftSequence, reply: opts.draft?.reply ?? opts.reply ?? "", composeState: "open", composerHeight: "255px" });
+        draftSequence: opts.draftSequence, reply: opts.draft?.reply ?? opts.reply ?? opts.quote ?? "", composeState: "open", composerHeight: "255px" });
       this.model.setReplyTo = function (postNumber, user) { this.setProperties({ reply_to_post_number: postNumber ?? null, reply_to_user: postNumber ? user : null }); };
       if (!opts.draft) this.model.setReplyTo(opts.post?.post_number, opts.post && { id: opts.post.user_id, username: opts.post.username });
       document.documentElement.style.setProperty("--composer-height", this.model.composerHeight);
@@ -120,7 +120,8 @@ function fixture(options = {}) {
     "discourse/lib/get-owner": { getOwnerWithFallback: () => options.noOwner ? undefined : owner },
     "discourse/lib/preload-store": { default: { get: key => options.preloadValues?.[key] } },
     "discourse/models/composer": { default: Composer },
-    "discourse/models/draft": { default: options.noDraft ? {} : Draft }
+    "discourse/models/draft": { default: options.noDraft ? {} : Draft },
+    ...(options.quoteModule ? { "discourse/lib/quote": options.quoteModule } : {})
   };
   window.require = name => { moduleRequests.push(name); if (!modules[name]) throw new Error("unknown module"); return modules[name]; };
   if (options.globalOwner) window.Discourse = { __container__: owner };
@@ -726,6 +727,125 @@ test("native Draft CF challenge returns CF_CHALLENGE without cooldown or leaking
     assert.equal(response.error.retryAt, undefined);
     assert.match(response.error.message, /Cloudflare 人机验证/);
     assert.doesNotMatch(JSON.stringify(response), /PRIVATE_SECRET_HTML|responseText/);
+    assert.equal(f.opened.length, 0);
+  }
+});
+
+test("quoting OP uses opts.quote and keeps topic-level reply without post record", async () => {
+  const nativeCalls = [];
+  const f = fixture({
+    quoteModule: {
+      buildQuote(target, contents, opts) {
+        nativeCalls.push({ target: plain(target), contents, opts: plain(opts) });
+        return `[quote="${target.username}, post:${target.post_number}, topic:${target.topic_id}, full:true"]\n${contents}\n[/quote]\n\n`;
+      }
+    }
+  });
+  const op = floor({ id: 10, post_number: 1, username: "op_author", name: "OP Name" });
+  const response = await f.request("reply", { topic: topic(), post: op, quote: { text: "first post text", full: true } });
+  assert.equal(response.ok, true);
+  assert.equal(response.result.opened, true);
+  assert.equal(nativeCalls.length, 1);
+  assert.equal(nativeCalls[0].target.username, "op_author");
+  assert.equal(nativeCalls[0].opts.full, true);
+  assert.equal(f.opened[0].post, undefined);
+  assert.equal(f.records.filter(record => record.type === "post").length, 0);
+  assert.equal(f.opened[0].quote, '[quote="op_author, post:1, topic:123, full:true"]\nfirst post text\n[/quote]\n\n');
+  assert.doesNotMatch(JSON.stringify(response), /first post text/);
+});
+
+test("quoting a reply floor falls back to canonical BBCode and honors nested quote overrides", async () => {
+  const f = fixture();
+  const response = await f.request("reply", {
+    topic: topic(),
+    post: floor({ id: 12, post_number: 2, username: "author" }),
+    quote: { text: "nested line", username: "inner_user", post: 9, topic: 456 }
+  });
+  assert.equal(response.ok, true);
+  assert.equal(f.opened[0].post.post_number, 2);
+  assert.equal(f.opened[0].quote, '[quote="inner_user, post:9, topic:456"]\nnested line\n[/quote]\n\n');
+});
+
+test("quoting with existing server reply draft appends quote and preserves draft fields, while edit draft conflicts", async () => {
+  const replyDraft = {
+    action: "reply", reply: "existing draft line", whisper: true, typingTime: 19,
+    reply_to_post_number: 4, pluginField: { keep: true }
+  };
+  const f = fixture({ draftResponse: async () => ({ draft: JSON.stringify(replyDraft), draft_sequence: 12 }) });
+  const response = await f.request("reply", {
+    topic: topic(),
+    post: floor(),
+    quote: { text: "appended quote" }
+  });
+  assert.equal(response.ok, true);
+  assert.equal(f.opened[0].quote, undefined);
+  assert.match(f.opened[0].reply, /^existing draft line\n\n\[quote="author, post:2, topic:123"\]\nappended quote\n\[\/quote\]\n\n$/);
+  assert.equal(f.opened[0].draft.reply, f.opened[0].reply);
+  assert.equal(f.opened[0].draft.whisper, true);
+  assert.equal(f.opened[0].draft.typingTime, 19);
+  assert.deepEqual(plain(f.opened[0].draft.pluginField), { keep: true });
+  assert.doesNotMatch(JSON.stringify(response), /existing draft line|appended quote/);
+
+  const editConflict = fixture({ draftResponse: async () => ({ draft: JSON.stringify({ action: "edit", reply: "editing old post" }), draft_sequence: 3 }) });
+  const conflictRes = await editConflict.request("reply", { topic: topic(), post: floor(), quote: { text: "quote" } });
+  assert.equal(conflictRes.ok, false);
+  assert.equal(conflictRes.error.code, "DRAFT_CONFLICT");
+  assert.equal(editConflict.opened.length, 0);
+});
+
+test("quoting into an already open or collapsed same-topic composer inserts quote without retargeting reply", async () => {
+  const inserted = [];
+  const f = fixture();
+  f.appEvents.on("composer:insert-block", text => inserted.push(text));
+  await f.request("reply", { topic: topic(), post: floor({ id: 12, post_number: 2 }) });
+  const model = f.composer.model;
+  model.setProperties({ reply: "unsaved work" });
+
+  // Open state: triggers composer:insert-block and keeps reply_to_post_number at 2.
+  const openRes = await f.request("reply", {
+    topic: topic(),
+    post: floor({ id: 15, post_number: 5, username: "other" }),
+    quote: { text: "selected from #5" }
+  });
+  assert.equal(openRes.ok, true);
+  assert.equal(inserted.length, 1);
+  assert.equal(inserted[0], '[quote="other, post:5, topic:123"]\nselected from #5\n[/quote]\n\n');
+  assert.equal(model.post.post_number, 2);
+  assert.equal(model.reply_to_post_number, 2);
+  assert.equal(f.opened.length, 1);
+
+  // Collapsed draft state: appends to model.reply, calls openIfDraft, keeps reply target 2.
+  model.setProperties({ composeState: "draft", composerHeight: "360px" });
+  f.document.documentElement.style.setProperty("--composer-height", "40px");
+  const draftRes = await f.request("reply", {
+    topic: topic(),
+    post: floor({ id: 16, post_number: 6, username: "sixth" }),
+    quote: { text: "selected from #6" }
+  });
+  assert.equal(draftRes.ok, true);
+  assert.equal(model.composeState, "open");
+  assert.equal(f.document.documentElement.style.getPropertyValue("--composer-height"), "360px");
+  assert.match(model.reply, /^unsaved work\n\n\[quote="sixth, post:6, topic:123"\]\nselected from #6\n\[\/quote\]\n\n$/);
+  assert.equal(model.post.post_number, 2);
+  assert.equal(model.reply_to_post_number, 2);
+  assert.equal(f.opened.length, 1);
+});
+
+test("invalid quote payloads fail before draft load or composer open", async () => {
+  for (const payload of [
+    { topic: topic(), post: null, quote: { text: "hello" } },
+    { topic: topic(), post: floor(), quote: { text: "   \n  " } },
+    { topic: topic(), post: floor(), quote: { text: "a".repeat(16001) } },
+    { topic: topic(), post: floor(), quote: { text: "ok", username: "bad user" } },
+    { topic: topic(), post: floor(), quote: { text: "ok", post: -1 } },
+    { topic: topic(), post: floor(), quote: { text: "ok", topic: 0 } },
+    { topic: topic(), post: floor({ deleted_at: "2026-11-01" }), quote: { text: "ok" } },
+    { topic: topic(), post: floor({ hidden: true }), quote: { text: "ok" } }
+  ]) {
+    const f = fixture();
+    const res = await f.request("reply", payload);
+    assert.equal(res.ok, false);
+    assert.equal(f.draftGets.length, 0);
     assert.equal(f.opened.length, 0);
   }
 });

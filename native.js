@@ -197,6 +197,78 @@
     };
   }
 
+  const quoteMaxLength = 16000;
+
+  function normalizeQuoteInput(raw) {
+    if (raw == null) return null;
+    if (!raw || typeof raw !== "object" || typeof raw.text !== "string") {
+      throw new NativeError("INVALID_QUOTE", "无法引用当前选中的内容。");
+    }
+    const text = raw.text.replace(/\r\n?/g, "\n").trim();
+    if (!text || text.length > quoteMaxLength) {
+      throw new NativeError("INVALID_QUOTE", "无法引用当前选中的内容。");
+    }
+    let username;
+    if (raw.username != null) {
+      if (typeof raw.username !== "string") throw new NativeError("INVALID_QUOTE", "无法引用当前选中的内容。");
+      const trimmed = raw.username.trim();
+      if (!token(trimmed) || /[\s",\]]/.test(trimmed)) throw new NativeError("INVALID_QUOTE", "无法引用当前选中的内容。");
+      username = trimmed;
+    }
+    let post;
+    if (raw.post != null) {
+      if (!positive(raw.post)) throw new NativeError("INVALID_QUOTE", "无法引用当前选中的内容。");
+      post = raw.post;
+    }
+    let topic;
+    if (raw.topic != null) {
+      if (!positive(raw.topic)) throw new NativeError("INVALID_QUOTE", "无法引用当前选中的内容。");
+      topic = raw.topic;
+    }
+    return {
+      text,
+      ...(username ? { username } : {}),
+      ...(post ? { post } : {}),
+      ...(topic ? { topic } : {}),
+      ...(raw.full === true ? { full: true } : {})
+    };
+  }
+
+  function buildQuoteBlock(post, quote) {
+    const quoteTarget = {
+      username: post.username,
+      name: post.name,
+      post_number: post.post_number,
+      topic_id: post.topic_id || post.topic?.id
+    };
+    const opts = {
+      ...(quote.username ? { username: quote.username } : {}),
+      ...(quote.post ? { post: quote.post } : {}),
+      ...(quote.topic ? { topic: quote.topic } : {}),
+      ...(quote.full ? { full: true } : {})
+    };
+    const nativeBuildQuote = requireModule("discourse/lib/quote")?.buildQuote;
+    if (typeof nativeBuildQuote === "function") {
+      try {
+        const built = nativeBuildQuote(quoteTarget, quote.text, opts);
+        if (typeof built === "string" && built.trim()) return built;
+      } catch { /* Fallback to canonical Discourse quote formatting below. */ }
+    }
+    const author = String(opts.username || quoteTarget.username || "").replace(/["\],\r\n]/g, "").trim();
+    if (!author) throw new NativeError("INVALID_QUOTE", "无法确定被引用楼层的作者。");
+    const postNumber = positive(opts.post) ? opts.post : quoteTarget.post_number;
+    const topicId = positive(opts.topic) ? opts.topic : quoteTarget.topic_id;
+    const params = [author, `post:${postNumber}`, `topic:${topicId}`];
+    if (opts.full) params.push("full:true");
+    return `[quote="${params.join(", ")}"]\n${quote.text}\n[/quote]\n\n`;
+  }
+
+  function appendQuoteToReply(existing, quotedText) {
+    if (typeof existing !== "string" || !existing) return quotedText;
+    const separator = existing.endsWith("\n\n") ? "" : existing.endsWith("\n") ? "\n" : "\n\n";
+    return `${existing}${separator}${quotedText}`;
+  }
+
   async function reply(clientId, payload, requestToken) {
     const input = payload?.topic;
     if (!positive(input?.id)) throw new NativeError("INVALID_TOPIC", "无法确定回复的话题，请重新打开帖子。");
@@ -234,6 +306,12 @@
       throw new NativeError("INVALID_POST", "回复楼层与当前话题不符。");
     }
     if (target?.deleted_at || target?.user_deleted || target?.hidden) throw new NativeError("POST_UNAVAILABLE", "该楼层已删除或隐藏，请回复话题而非该楼层。");
+    let quotedText = null;
+    if (payload?.quote != null) {
+      if (!target || !token(target.username)) throw new NativeError("INVALID_QUOTE", "无法引用当前选中的内容。");
+      const quote = normalizeQuoteInput(payload.quote);
+      quotedText = buildQuoteBlock({ ...target, topic_id: target.topic_id || input.id }, quote);
+    }
     const epoch = routeEpoch;
     // Discourse's cached-record hydration consumes attrs in place, including
     // deleting unchanged draft_key/draft_sequence. Never read request identity
@@ -262,18 +340,36 @@
       // Closing and collapsing are different native lifecycles: close() clears
       // model; collapse() keeps it in DRAFT at 40px. The site's reopen action
       // restores the saved height without reloading/replacing the unsaved body.
-      if (get(model, "composeState") === Composer.DRAFT) {
-        if (typeof composer.openIfDraft !== "function") throw new NativeError("COMPOSER_UNSUPPORTED", "原版草稿暂不能安全展开，请在原版页面继续回复。");
-        composer.openIfDraft();
-      } else if (![Composer.OPEN, Composer.FULLSCREEN].filter(Boolean).includes(get(model, "composeState"))) {
-        throw new NativeError("COMPOSER_BUSY", "原版编辑器状态正在变化，请稍候再回复。");
+      const composeState = get(model, "composeState");
+      if (quotedText) {
+        if (composeState === Composer.DRAFT) {
+          if (typeof composer.openIfDraft !== "function") throw new NativeError("COMPOSER_UNSUPPORTED", "原版草稿暂不能安全展开，请在原版页面继续回复。");
+          ensureCurrent();
+          if (composer.model !== model) throw new NativeError("COMPOSER_BUSY", "原版编辑器已切换，请重新选择回复。");
+          model.setProperties({ reply: appendQuoteToReply(get(model, "reply"), quotedText) });
+          composer.openIfDraft();
+        } else if ([Composer.OPEN, Composer.FULLSCREEN].filter(Boolean).includes(composeState)) {
+          ensureCurrent();
+          if (composer.model !== model) throw new NativeError("COMPOSER_BUSY", "原版编辑器已切换，请重新选择回复。");
+          if (typeof eventService?.trigger === "function") eventService.trigger("composer:insert-block", quotedText);
+          else model.setProperties({ reply: appendQuoteToReply(get(model, "reply"), quotedText) });
+        } else {
+          throw new NativeError("COMPOSER_BUSY", "原版编辑器状态正在变化，请稍候再回复。");
+        }
+      } else {
+        if (composeState === Composer.DRAFT) {
+          if (typeof composer.openIfDraft !== "function") throw new NativeError("COMPOSER_UNSUPPORTED", "原版草稿暂不能安全展开，请在原版页面继续回复。");
+          composer.openIfDraft();
+        } else if (![Composer.OPEN, Composer.FULLSCREEN].filter(Boolean).includes(composeState)) {
+          throw new NativeError("COMPOSER_BUSY", "原版编辑器状态正在变化，请稍候再回复。");
+        }
+        ensureCurrent();
+        if (composer.model !== model) throw new NativeError("COMPOSER_BUSY", "原版编辑器已切换，请重新选择回复。");
+        model.setProperties({ post: targetPost });
+        // New Discourse models store reply_to_* independently from post; changing
+        // only post leaves the outgoing reply aimed at the previous floor.
+        if (typeof model.setReplyTo === "function") model.setReplyTo(targetPost?.post_number, targetPost && { ...pick(targetPost, ["username", "name", "avatar_template"]), id: get(targetPost, "user_id") });
       }
-      ensureCurrent();
-      if (composer.model !== model) throw new NativeError("COMPOSER_BUSY", "原版编辑器已切换，请重新选择回复。");
-      model.setProperties({ post: targetPost });
-      // New Discourse models store reply_to_* independently from post; changing
-      // only post leaves the outgoing reply aimed at the previous floor.
-      if (typeof model.setReplyTo === "function") model.setReplyTo(targetPost?.post_number, targetPost && { ...pick(targetPost, ["username", "name", "avatar_template"]), id: get(targetPost, "user_id") });
       if (typeof composer.set === "function") composer.set("skipJumpOnSave", true);
       else composer.skipJumpOnSave = true;
     } else {
@@ -286,16 +382,24 @@
         let data;
         try { data = typeof draft.draft === "string" ? JSON.parse(draft.draft) : draft.draft; } catch { throw new NativeError("INVALID_DRAFT", "原版草稿无法读取，请在原版处理；阅读器不会覆盖或删除它。"); }
         if (!data || typeof data !== "object" || typeof data.reply !== "string") throw new NativeError("INVALID_DRAFT", "原版草稿格式不兼容，请在原版处理；阅读器不会覆盖或删除它。");
-        opts.reply = data.reply;
-        if (typeof data.whisper === "boolean") opts.whisper = data.whisper;
-        if (typeof Composer.isEditDraft === "function" && Composer.isEditDraft(data)) opts.draft = data;
-        else if (data.action && data.action !== Composer.REPLY) throw new NativeError("DRAFT_CONFLICT", "已有其它操作的原版草稿，请先在原版处理。");
-        else {
+        if (typeof Composer.isEditDraft === "function" && Composer.isEditDraft(data)) {
+          if (quotedText) throw new NativeError("DRAFT_CONFLICT", "已有编辑中的原版草稿，请先在原版处理后再引用。");
+          opts.reply = data.reply;
+          if (typeof data.whisper === "boolean") opts.whisper = data.whisper;
+          opts.draft = data;
+        } else if (data.action && data.action !== Composer.REPLY) {
+          throw new NativeError("DRAFT_CONFLICT", "已有其它操作的原版草稿，请先在原版处理。");
+        } else {
           // Native loadDraft restores all registered fields, including reply
           // target, typing time and plugin metadata. Body-only restoration
           // would overwrite those fields on the next native autosave.
-          opts.draft = { ...data, action: Composer.REPLY };
+          const nextReply = quotedText ? appendQuoteToReply(data.reply, quotedText) : data.reply;
+          opts.reply = nextReply;
+          if (typeof data.whisper === "boolean") opts.whisper = data.whisper;
+          opts.draft = { ...data, action: Composer.REPLY, ...(quotedText ? { reply: nextReply } : {}) };
         }
+      } else if (quotedText) {
+        opts.quote = quotedText;
       }
       requestToken.phase = "composer";
       await composer.open(opts); // The original service owns discard/dirty-draft confirmations.

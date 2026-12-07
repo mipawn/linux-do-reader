@@ -504,6 +504,33 @@ a.author-name:hover { color: var(--accent-text); text-decoration: underline; }
 .user-card-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .user-card-footer { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 9px; border-top: 1px solid var(--border); }
 .user-card-footer .secondary-button { flex: 1 1 auto; }
+.quote-bar {
+  position: fixed;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+}
+.quote-bar-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.quote-bar-button:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent-text); }
+.quote-bar-button .ic { --icon-size: 14px; }
+.quote-copy-button { color: var(--muted); font-weight: 500; }
 .toast { position: fixed; z-index: 4; right: 20px; bottom: 20px; color: var(--ink); background: var(--paper); padding: 10px 14px; border-radius: 7px; border: 1px solid var(--border); box-shadow: var(--shadow); }
 
 @container (max-width: 710px) {

@@ -25,6 +25,7 @@
   let nativeClient, contextRequest, imagePreview, polls;
   let recoveryTimer;
   let headerLogo;
+  let activeQuote = null, selectingText = false, quoteUpdateTimer = null;
   const pageLoadedAt = Date.now();
   let pageClearedChallenge = false;
   function normalizedSearch(search) {
@@ -1041,6 +1042,7 @@
           </div>
         </section>
       </div>
+      <div id="quote-bar" class="quote-bar" role="toolbar" aria-label="引用选中内容" hidden></div>
       <div id="menu" class="popup" hidden></div>
       <div id="toast" class="toast" role="status" hidden></div>`;
     root.append(shell);
@@ -1073,10 +1075,30 @@
       button("上一篇话题", "step", { className: "quiet-icon", symbol: "up", iconOnly: true, value: "-1" }),
       button("下一篇话题", "step", { className: "quiet-icon", symbol: "down", iconOnly: true, value: "1" })
     );
+    const quoteBar = $("#quote-bar");
+    const preserveSelection = event => {
+      if (event.target?.closest?.('[data-action="quote-reply"], [data-action="quote-copy"]')) {
+        event.preventDefault();
+      }
+    };
+    quoteBar?.addEventListener?.("mousedown", preserveSelection);
+    quoteBar?.addEventListener?.("pointerdown", preserveSelection);
+    $("#read-scroll")?.addEventListener?.("scroll", hideQuoteBar);
     root.addEventListener("click", clicked);
     root.addEventListener("keydown", keydown);
+    root.addEventListener("mouseup", () => { selectingText = false; scheduleQuoteUpdate(); });
+    root.addEventListener("keyup", () => { selectingText = false; scheduleQuoteUpdate(); });
     for (const type of ["pointerover", "pointerout", "pointerdown", "pointerup", "pointercancel", "pointermove"]) {
-      root.addEventListener(type, interactionPointer);
+      root.addEventListener(type, event => {
+        if (type === "pointerdown" && !event.target?.closest?.("#quote-bar")) {
+          selectingText = true;
+          hideQuoteBar();
+        } else if (type === "pointerup" || type === "pointercancel") {
+          selectingText = false;
+          scheduleQuoteUpdate();
+        }
+        interactionPointer(event);
+      });
     }
     root.addEventListener("change", event => {
       if (event.target.id !== "reply-sort" || !state.detail) return;
@@ -1369,6 +1391,7 @@
   }
 
   function clearTopic() {
+    hideQuoteBar();
     clearInteractionTimers();
     userCardRequest?.abort();
     userCardRequest = null;
@@ -1401,6 +1424,7 @@
     if (activate) openTopicInView();
     closeMenu();
     if (state.selected?.id === topic.id && (state.topicBusy || (!force && state.detail))) return;
+    hideQuoteBar();
     clearInteractionTimers();
     imagePreview?.close({ restoreFocus: false });
     polls?.destroy();
@@ -1494,11 +1518,244 @@
     return control;
   }
 
-  async function replyTo(floor) {
+  const quoteMaxLength = 16000;
+  const quoteBlockTags = new Set(["P", "DIV", "BLOCKQUOTE", "ASIDE", "PRE", "H1", "H2", "H3", "H4", "H5", "H6", "LI", "TR", "DT", "DD", "FIGCAPTION", "SUMMARY"]);
+
+  function getSelectionRange() {
+    if (!root) return null;
+    let range = null;
+    try {
+      const shadowSelection = typeof root.getSelection === "function" ? root.getSelection() : null;
+      if (shadowSelection?.rangeCount > 0) range = shadowSelection.getRangeAt(0);
+    } catch {}
+    if (!range) {
+      try {
+        const winSelection = typeof window.getSelection === "function" ? window.getSelection() : null;
+        if (typeof winSelection?.getComposedRanges === "function") {
+          const composed = winSelection.getComposedRanges({ shadowRoots: [root] });
+          if (composed?.length) {
+            const item = composed[0];
+            if (typeof document.createRange === "function") {
+              const built = document.createRange();
+              built.setStart(item.startContainer, item.startOffset);
+              built.setEnd(item.endContainer, item.endOffset);
+              range = built;
+            } else {
+              range = item;
+            }
+          }
+        }
+        if (!range && winSelection?.rangeCount > 0) range = winSelection.getRangeAt(0);
+      } catch {}
+    }
+    if (!range || range.collapsed) return null;
+    const startNode = range.startContainer;
+    const endNode = range.endContainer;
+    if (!startNode || !endNode || !root.contains(startNode) || !root.contains(endNode)) return null;
+    return range;
+  }
+
+  function clearReaderSelection() {
+    try { root?.getSelection?.()?.removeAllRanges?.(); } catch {}
+    try { window.getSelection?.()?.removeAllRanges?.(); } catch {}
+  }
+
+  function elementOf(node) {
+    if (!node) return null;
+    return node.nodeType === 1 || typeof node.closest === "function" ? node : node.parentNode || null;
+  }
+
+  function extractNodeQuoteText(container) {
+    const parts = [];
+    const appendBreak = () => {
+      if (!parts.length) return;
+      const last = parts[parts.length - 1];
+      if (!last.endsWith("\n")) parts.push("\n");
+    };
+    const walk = (node, inPre = false) => {
+      if (!node) return;
+      if (typeof node === "string") { parts.push(node); return; }
+      if (node.nodeType === 3) {
+        parts.push(inPre ? node.textContent : node.textContent.replace(/[ \t\r\n]+/g, " "));
+        return;
+      }
+      const tag = node.tagName;
+      if (!tag && Array.isArray(node.childNodes)) {
+        for (const child of node.childNodes) walk(child, inPre);
+        return;
+      }
+      if (!tag) return;
+      if (node.classList?.contains("ld-quote-title") || node.classList?.contains("ld-poll")) return;
+      if (tag === "BR") { parts.push("\n"); return; }
+      if (tag === "IMG") {
+        if (node.classList?.contains("emoji") && node.alt) parts.push(node.alt);
+        return;
+      }
+      if (tag === "HR") {
+        appendBreak();
+        parts.push("---\n");
+        return;
+      }
+      const nextPre = inPre || tag === "PRE";
+      const isBlock = quoteBlockTags.has(tag);
+      if (isBlock) appendBreak();
+      for (const child of node.childNodes || []) walk(child, nextPre);
+      if (isBlock) appendBreak();
+    };
+    walk(container, false);
+    return parts.join("").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  }
+
+  function extractQuoteText(range) {
+    if (!range) return "";
+    if (typeof range.cloneContents === "function") {
+      try {
+        const fragment = range.cloneContents();
+        const text = extractNodeQuoteText(fragment);
+        if (text) return text;
+      } catch {}
+    }
+    return typeof range.toString === "function" ? range.toString().replace(/\r\n?/g, "\n").trim() : "";
+  }
+
+  function resolveSelectionQuote(range) {
+    const detail = state.detail;
+    if (!range || !state.onScreen || !detail || imagePreview?.isOpen?.()) return null;
+    const startEl = elementOf(range.startContainer);
+    const endEl = elementOf(range.endContainer);
+    const startContent = startEl?.closest?.(".post-content");
+    const endContent = endEl?.closest?.(".post-content");
+    if (!startContent || startContent !== endContent) return null;
+    if (startContent.classList?.contains("post-placeholder")) return null;
+    if (startEl?.closest?.(".ld-poll, .ld-quote-title") || endEl?.closest?.(".ld-poll, .ld-quote-title")) return null;
+    const article = startContent.closest("[data-post-number]");
+    const floor = Number(article?.dataset?.postNumber);
+    const post = postByFloor(floor);
+    if (!post || globalThis.LDDiscussion.postState(post) !== "available" || !validUsername(post.username)) return null;
+    const text = extractQuoteText(range);
+    if (!text || text.length > quoteMaxLength) return null;
+    const quote = { text };
+    const startNested = startEl?.closest?.("aside.ld-quote");
+    const endNested = endEl?.closest?.("aside.ld-quote");
+    if (startNested && startNested === endNested && startContent.contains(startNested)) {
+      const nestedUsername = validUsername(startNested.dataset?.ldQuoteUsername);
+      const nestedPost = Number(startNested.dataset?.ldQuotePost);
+      const nestedTopic = Number(startNested.dataset?.ldQuoteTopic);
+      if (nestedUsername) quote.username = nestedUsername;
+      if (Number.isSafeInteger(nestedPost) && nestedPost > 0) quote.post = nestedPost;
+      if (Number.isSafeInteger(nestedTopic) && nestedTopic > 0) quote.topic = nestedTopic;
+    } else {
+      const fullText = extractNodeQuoteText(startContent);
+      if (fullText && fullText === text) quote.full = true;
+    }
+    return { floor, post, quote, range };
+  }
+
+  function formatQuoteMarkdown(post, quote) {
+    const author = validUsername(quote.username) || validUsername(post.username) || "";
+    const postNumber = Number.isSafeInteger(quote.post) && quote.post > 0 ? quote.post : post.post_number;
+    const topicId = Number.isSafeInteger(quote.topic) && quote.topic > 0 ? quote.topic : (post.topic_id || state.detail?.data?.id);
+    const params = [author, `post:${postNumber}`, `topic:${topicId}`];
+    if (quote.full) params.push("full:true");
+    return `[quote="${params.join(", ")}"]\n${quote.text}\n[/quote]\n\n`;
+  }
+
+  async function copyText(text) {
+    if (!text) return false;
+    try {
+      if (typeof navigator?.clipboard?.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {}
+    try {
+      if (typeof document.createElement !== "function" || !document.body) return false;
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.append(area);
+      area.select();
+      const copied = typeof document.execCommand === "function" && document.execCommand("copy");
+      area.remove();
+      return !!copied;
+    } catch {
+      return false;
+    }
+  }
+
+  function hideQuoteBar() {
+    clearTimeout(quoteUpdateTimer);
+    quoteUpdateTimer = null;
+    activeQuote = null;
+    if (!root) return;
+    const bar = $("#quote-bar");
+    if (!bar) return;
+    bar.hidden = true;
+    bar.replaceChildren?.();
+  }
+
+  function positionQuoteBar(bar, range) {
+    const rect = range.getBoundingClientRect?.() || range.getClientRects?.()?.[0];
+    if (!rect || (!rect.width && !rect.height)) return false;
+    const viewport = $("#read-scroll");
+    const bounds = viewport?.getBoundingClientRect?.();
+    if (bounds && (rect.bottom < bounds.top || rect.top > bounds.bottom)) return false;
+    const width = bar.offsetWidth || 160;
+    const height = bar.offsetHeight || 34;
+    const center = rect.left + rect.width / 2;
+    const left = Math.max(12, Math.min(center - width / 2, innerWidth - width - 12));
+    const aboveTop = rect.top - height - 8;
+    const top = aboveTop >= 12 ? aboveTop : Math.min(rect.bottom + 8, innerHeight - height - 12);
+    bar.style.left = `${Math.round(left)}px`;
+    bar.style.top = `${Math.round(Math.max(12, top))}px`;
+    return true;
+  }
+
+  function renderQuoteBar(resolved) {
+    const bar = $("#quote-bar");
+    if (!bar || !resolved) { hideQuoteBar(); return; }
+    activeQuote = resolved;
+    const buttons = [];
+    if (canReply(state.detail)) {
+      const quoteReply = button("引用", "quote-reply", { className: "quote-bar-button", symbol: "comment" });
+      quoteReply.disabled = !!state.detail.replyBusy;
+      quoteReply.title = "引用选中内容回复（快捷键 Q）";
+      buttons.push(quoteReply);
+    }
+    const copyButton = button("复制引用", "quote-copy", { className: "quote-bar-button quote-copy-button" });
+    copyButton.title = "复制 Discourse 引用格式";
+    buttons.push(copyButton);
+    bar.replaceChildren(...buttons);
+    bar.hidden = false;
+    if (!positionQuoteBar(bar, resolved.range)) hideQuoteBar();
+  }
+
+  function updateQuoteBar() {
+    if (!state.onScreen || !state.detail || imagePreview?.isOpen?.()) {
+      hideQuoteBar();
+      return;
+    }
+    const resolved = resolveSelectionQuote(getSelectionRange());
+    if (!resolved) hideQuoteBar();
+    else renderQuoteBar(resolved);
+  }
+
+  function scheduleQuoteUpdate() {
+    clearTimeout(quoteUpdateTimer);
+    quoteUpdateTimer = setTimeout(() => {
+      quoteUpdateTimer = null;
+      if (!selectingText) updateQuoteBar();
+    }, 30);
+  }
+
+  async function replyTo(floor, quote = null) {
     const detail = state.detail;
     if (!detail || detail.replyBusy || !canReply(detail) || !state.onScreen || !navigation.readerRoute(location.pathname)) return;
     const post = floor > 0 ? [...detail.posts.values()].find(value => value.post_number === floor) : null;
     if (floor > 0 && (!post || globalThis.LDDiscussion.postState(post) !== "available")) return;
+    if (quote && (!post || !validUsername(post.username))) return;
     if (forum.requestQueue.cooldown()) {
       const error = forum.requestQueue.busyError();
       notify(error.message);
@@ -1511,14 +1768,17 @@
       return;
     }
     detail.replyBusy = true;
-    for (const control of root.querySelectorAll('[data-action="reply"]')) control.disabled = true;
+    for (const control of root.querySelectorAll('[data-action="reply"], [data-action="quote-reply"]')) control.disabled = true;
     try {
       const { data } = detail;
       const topic = Object.fromEntries(["id", "title", "fancy_title", "slug", "category_id", "closed", "archived", "archetype", "draft_key", "draft_sequence", "posts_count", "highest_post_number"]
         .map(key => [key, data[key]]));
       topic.details = { can_create_post: data.details?.can_create_post };
+      const stream = Array.isArray(detail.stream) ? detail.stream.filter(id => Number.isSafeInteger(id) && id > 0) : [];
+      if (stream.length) topic.post_stream = { stream, posts: [] };
       const target = post && Object.fromEntries(["id", "post_number", "topic_id", "user_id", "post_type", "username", "display_username", "name", "avatar_template"].map(key => [key, post[key]]));
-      const result = await getNativeClient().reply(topic, target);
+      const client = getNativeClient();
+      const result = quote ? await client.reply(topic, target, quote) : await client.reply(topic, target);
       if (result?.opened === false && !result.login && state.detail === detail) notify("原站编辑器尚未打开，请重试或在原站回复。");
     } catch (error) {
       if (error.challenge) {
@@ -1534,7 +1794,7 @@
     } finally {
       detail.replyBusy = false;
       if (state.detail === detail && state.onScreen) {
-        for (const control of root.querySelectorAll('[data-action="reply"]')) control.disabled = !canReply(detail);
+        for (const control of root.querySelectorAll('[data-action="reply"], [data-action="quote-reply"]')) control.disabled = !canReply(detail);
         sizeReader();
       }
     }
@@ -2682,6 +2942,7 @@
   }
 
   function openMenu(name, trigger, context = null) {
+    hideQuoteBar();
     closeSidebar();
     const wasOpen = state.openMenu?.trigger === trigger;
     closeMenu();
@@ -2743,6 +3004,7 @@
   }
 
   function openSidebar(trigger) {
+    hideQuoteBar();
     closeMenu();
     if (state.sidebarMenu) { closeSidebar(true); return; }
     const nativeButton = nativeSidebarButton();
@@ -2785,12 +3047,13 @@
   }
 
   function clicked(event) {
-    if (imagePreview?.handleClick(event)) { closeMenu(); closeSidebar(); return; }
+    if (imagePreview?.handleClick(event)) { hideQuoteBar(); closeMenu(); closeSidebar(); return; }
     const control = event.target.closest("[data-action]");
     const inMenu = event.target.closest("#menu");
     const action = control?.dataset.action;
     const value = control?.dataset.value;
     if (control?.disabled || control?.getAttribute("aria-disabled") === "true") return;
+    if (!["quote-reply", "quote-copy"].includes(action) && control) hideQuoteBar();
     const inlineLink = action === "user-card" && control.classList.contains("boost") ? event.target.closest?.("a") : null;
     if (inlineLink && (inlineLink.href || inlineLink.getAttribute?.("href"))) {
       closeMenu();
@@ -2857,6 +3120,24 @@
       case "more-topics": clearChallengeBeforeRetry(); listPager?.resume(); loadList(true).catch(() => {}); break;
       case "retry-topic": clearChallengeBeforeRetry(); selectTopic(state.selected); break;
       case "reply": void replyTo(Number(value)); break;
+      case "quote-reply": {
+        const current = activeQuote;
+        hideQuoteBar();
+        clearReaderSelection();
+        if (current) void replyTo(current.floor, current.quote);
+        break;
+      }
+      case "quote-copy": {
+        const current = activeQuote;
+        hideQuoteBar();
+        clearReaderSelection();
+        if (current) {
+          void copyText(formatQuoteMarkdown(current.post, current.quote)).then(ok => {
+            notify(ok ? "已复制引用" : "复制失败，请手动复制。");
+          });
+        }
+        break;
+      }
       case "refresh-topic":
         clearChallengeBeforeRetry();
         if (state.selected) selectTopic(state.selected, true, null, { force: true });
@@ -2942,8 +3223,26 @@
     }
   }
 
+  function isEditableTarget(target) {
+    const node = elementOf(target);
+    if (!node) return false;
+    return !!node.closest?.('input, textarea, select, [contenteditable="true"]') || node.isContentEditable === true;
+  }
+
   function keydown(event) {
     if (imagePreview?.handleKeydown(event)) return;
+    if ((event.key === "q" || event.key === "Q") && !event.defaultPrevented && !event.isComposing &&
+        !event.ctrlKey && !event.metaKey && !event.altKey && !isEditableTarget(event.target)) {
+      const current = activeQuote || resolveSelectionQuote(getSelectionRange());
+      if (current && canReply(state.detail) && !state.detail?.replyBusy) {
+        event.preventDefault();
+        event.stopPropagation();
+        hideQuoteBar();
+        clearReaderSelection();
+        void replyTo(current.floor, current.quote);
+        return;
+      }
+    }
     if (event.key === "ArrowDown" && !event.defaultPrevented && !event.isComposing &&
         !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
       const control = event.target.closest?.('.reaction-action[data-action="react"]');
@@ -2979,6 +3278,7 @@
       event.stopPropagation();
       if (state.openMenu) closeMenu(true);
       else if (state.sidebarMenu) closeSidebar(true);
+      else if (activeQuote) { hideQuoteBar(); clearReaderSelection(); }
       else hideReader();
     }
   }
@@ -3077,6 +3377,7 @@
   }
 
   function hideReader(restore = true, preserveMode = false) {
+    hideQuoteBar();
     clearInteractionTimers();
     userCardRequest?.abort();
     userCardRequest = null;
@@ -3265,8 +3566,28 @@
       closeMenu();
       if (!state.sidebarMenu?.panel?.contains(event.target) && !event.target.closest(".fk-d-menu, .d-modal")) closeSidebar();
     }, true);
+    document.addEventListener("selectionchange", () => {
+      if (!state.onScreen || !state.detail || selectingText) return;
+      const range = getSelectionRange();
+      if (!range) hideQuoteBar();
+      else scheduleQuoteUpdate();
+    });
     document.addEventListener("keydown", event => {
-      if (event.key === "Escape" && !event.defaultPrevented && state.sidebarMenu && !event.target.closest?.(".fk-d-menu, .d-modal")) closeSidebar(true);
+      if (event.key === "Escape" && !event.defaultPrevented && state.sidebarMenu && !event.target.closest?.(".fk-d-menu, .d-modal")) {
+        closeSidebar(true);
+        return;
+      }
+      if (!state.onScreen || !state.detail || event.defaultPrevented || event.isComposing ||
+          event.ctrlKey || event.metaKey || event.altKey) return;
+      if ((event.key === "q" || event.key === "Q") && !isEditableTarget(event.target) && !event.composedPath?.().includes(host)) {
+        const current = activeQuote || resolveSelectionQuote(getSelectionRange());
+        if (current && canReply(state.detail) && !state.detail.replyBusy) {
+          event.preventDefault();
+          hideQuoteBar();
+          clearReaderSelection();
+          void replyTo(current.floor, current.quote);
+        }
+      }
     });
     if (navigation.readerRoute(location.pathname)) showReader();
     window.addEventListener("pagehide", () => hideReader(false, true));

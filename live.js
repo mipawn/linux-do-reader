@@ -51,7 +51,11 @@
     }
 
     context() { return this.request("context"); }
-    reply(topic, post) { return this.request("reply", { topic, post: post || null }); }
+    reply(topic, post, quote) {
+      const payload = { topic, post: post || null };
+      if (quote) payload.quote = quote;
+      return this.request("reply", payload);
+    }
 
     cancelReply(topicId) {
       if (this.closed || !id(topicId)) return;
