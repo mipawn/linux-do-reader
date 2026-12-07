@@ -1179,4 +1179,28 @@ test("selection quote bar supports reply quote, nested attribution, copy quote, 
   assert.equal(f.quoteBar.hidden, false);
   assert.equal(f.quoteBar.querySelector('[data-action="quote-reply"]'), null);
   assert.ok(f.quoteBar.querySelector('[data-action="quote-copy"]'));
+
+  // DocumentFragment-like cloneContents (non-Array iterable childNodes) preserves paragraphs, emoji alt and skips .ld-quote-title.
+  const fragP1 = new Node("p");
+  const emoji = new Node("img", "emoji");
+  emoji.alt = ":smile:";
+  fragP1.append({ nodeType: 3, textContent: "first " }, emoji);
+  const fragTitle = new Node("div", "ld-quote-title");
+  fragTitle.append({ nodeType: 3, textContent: "quoted:" });
+  const fragP2 = new Node("p");
+  fragP2.append({ nodeType: 3, textContent: "second line" });
+  const fragment = {
+    childNodes: {
+      *[Symbol.iterator]() {
+        yield fragTitle;
+        yield fragP1;
+        yield fragP2;
+      }
+    }
+  };
+  f.setSelection(range(p, p, "fallback", undefined, fragment));
+  f.api.updateQuoteBar();
+  f.api.clicked({ target: f.quoteBar.querySelector('[data-action="quote-copy"]'), preventDefault() {} });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(f.calls.copied.at(-1), '[quote="bob, post:2, topic:123"]\nfirst :smile:\n\nsecond line\n[/quote]\n\n');
 });

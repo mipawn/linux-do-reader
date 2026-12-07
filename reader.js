@@ -1567,10 +1567,11 @@
 
   function extractNodeQuoteText(container) {
     const parts = [];
-    const appendBreak = () => {
+    const appendBreak = (count = 1) => {
       if (!parts.length) return;
-      const last = parts[parts.length - 1];
-      if (!last.endsWith("\n")) parts.push("\n");
+      const tail = parts.slice(-2).join("");
+      const trailing = tail.endsWith("\n\n") ? 2 : tail.endsWith("\n") ? 1 : 0;
+      if (trailing < count) parts.push("\n".repeat(count - trailing));
     };
     const walk = (node, inPre = false) => {
       if (!node) return;
@@ -1580,11 +1581,10 @@
         return;
       }
       const tag = node.tagName;
-      if (!tag && Array.isArray(node.childNodes)) {
-        for (const child of node.childNodes) walk(child, inPre);
+      if (!tag) {
+        for (const child of node.childNodes || []) walk(child, inPre);
         return;
       }
-      if (!tag) return;
       if (node.classList?.contains("ld-quote-title") || node.classList?.contains("ld-poll")) return;
       if (tag === "BR") { parts.push("\n"); return; }
       if (tag === "IMG") {
@@ -1592,15 +1592,16 @@
         return;
       }
       if (tag === "HR") {
-        appendBreak();
-        parts.push("---\n");
+        appendBreak(2);
+        parts.push("---\n\n");
         return;
       }
       const nextPre = inPre || tag === "PRE";
       const isBlock = quoteBlockTags.has(tag);
-      if (isBlock) appendBreak();
+      const breakLines = tag === "LI" || tag === "TR" ? 1 : 2;
+      if (isBlock) appendBreak(breakLines);
       for (const child of node.childNodes || []) walk(child, nextPre);
-      if (isBlock) appendBreak();
+      if (isBlock) appendBreak(breakLines);
     };
     walk(container, false);
     return parts.join("").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
@@ -1706,10 +1707,11 @@
     const height = bar.offsetHeight || 34;
     const center = rect.left + rect.width / 2;
     const left = Math.max(12, Math.min(center - width / 2, innerWidth - width - 12));
+    const minTop = Math.max(12, bounds ? bounds.top + 8 : 12);
     const aboveTop = rect.top - height - 8;
-    const top = aboveTop >= 12 ? aboveTop : Math.min(rect.bottom + 8, innerHeight - height - 12);
+    const top = aboveTop >= minTop ? aboveTop : Math.min(rect.bottom + 8, innerHeight - height - 12);
     bar.style.left = `${Math.round(left)}px`;
-    bar.style.top = `${Math.round(Math.max(12, top))}px`;
+    bar.style.top = `${Math.round(Math.max(minTop, top))}px`;
     return true;
   }
 
@@ -3572,6 +3574,13 @@
       if (!range) hideQuoteBar();
       else scheduleQuoteUpdate();
     });
+    const finishSelection = () => {
+      if (!selectingText) return;
+      selectingText = false;
+      scheduleQuoteUpdate();
+    };
+    window.addEventListener("pointerup", finishSelection);
+    window.addEventListener("pointercancel", finishSelection);
     document.addEventListener("keydown", event => {
       if (event.key === "Escape" && !event.defaultPrevented && state.sidebarMenu && !event.target.closest?.(".fk-d-menu, .d-modal")) {
         closeSidebar(true);
