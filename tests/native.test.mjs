@@ -108,7 +108,7 @@ function fixture(options = {}) {
   };
   const services = {
     "service:current-user": Object.hasOwn(options, "user") ? options.user : new Record({ id: 7, username: "patrick", avatar_template: "/avatar/{size}.png", email: "private@example.test", csrf: "do-not-leak" }),
-    "service:site": new Record({ categories: [{ id: 2, name: "开发", slug: "development", color: "0088CC", internal_secret: "not-public" }], top_tags: [{ id: 3, name: "js", count: 9, secret: "not-public" }] }),
+    "service:site": new Record({ categories: [{ id: 2, name: "开发", slug: "development", color: "0088CC", read_restricted: true, internal_secret: "not-public" }], top_tags: [{ id: 3, name: "js", count: 9, secret: "not-public" }] }),
     "service:site-settings": { site_archived: options.siteArchived || false },
     "service:app-events": appEvents,
     "service:router": router,
@@ -156,6 +156,7 @@ test("context only exposes preload/service metadata without email, CSRF, presenc
   assert.equal("presenceEnabled" in response.result, false);
   assert.deepEqual(response.result.tags, [{ id: 3, name: "js", count: 9 }]);
   assert.equal(response.result.categories[0].id, 2);
+  assert.equal(response.result.categories[0].read_restricted, true);
   assert.doesNotMatch(JSON.stringify(response), /private@example|do-not-leak|internal_secret|not-public/);
   assert.equal(f.lookups.includes("service:presence"), false);
   assert.equal(f.lookups.includes("service:message-bus"), false);

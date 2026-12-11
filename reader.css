@@ -235,6 +235,41 @@ time, .metrics, .reply-count, .floor { font-variant-numeric: tabular-nums; }
 .category { font-weight: 620; }
 .category-dot { background: var(--dot, var(--accent-line)); width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; }
 .tag { white-space: nowrap; border-radius: 4px; background: var(--chip); padding: 0 5px; }
+.topic-level {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  border-radius: 4px;
+  padding: 0 5px;
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 680;
+  letter-spacing: .01em;
+  border: 1px solid var(--border-strong);
+  background: var(--chip);
+  color: var(--muted);
+}
+.topic-level-1 {
+  color: color-mix(in srgb, #2e8b57 72%, var(--ink));
+  background: color-mix(in srgb, #2e8b57 12%, transparent);
+  border-color: color-mix(in srgb, #2e8b57 30%, transparent);
+}
+.topic-level-2 {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.topic-level-3 {
+  color: color-mix(in srgb, #c98a1c 74%, var(--ink));
+  background: color-mix(in srgb, #d69e2e 14%, transparent);
+  border-color: color-mix(in srgb, #d69e2e 34%, transparent);
+}
+.topic-level-4 {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+}
 button.category:hover, button.tag:hover { color: var(--accent-text); text-decoration: underline; text-underline-offset: 3px; }
 .row-meta { margin-left: 12px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px; color: var(--dim); font-size: 13px; min-width: 0; }
 .person, .metrics, .stat, .post-author { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }

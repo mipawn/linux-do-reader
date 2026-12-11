@@ -693,3 +693,67 @@ test("topic list avatar opens user card without opening topic, while modifier cl
   assert.equal(modEvent.defaultPrevented, false);
   assert.equal(f.api.state.openMenu, null);
 });
+
+test("topic list chips display topic access level after category and before tags without duplication", () => {
+  const f = fixture();
+  const categories = [
+    { id: 4, name: "开发调优", slug: "develop", color: "33FFFF", read_restricted: false },
+    { id: 40, name: "开发调优", slug: "develop-lv2", color: "33FFFF", parent_category_id: 4, read_restricted: true },
+    { id: 36, name: "福利羊毛", slug: "welfare", color: "E45735", read_restricted: false },
+    { id: 360, name: "福利羊毛, Lv3", slug: "welfare-lv3", color: "E45735", parent_category_id: 36, read_restricted: true },
+    { id: 11, name: "搞七捻三", slug: "gossip", color: "3AB54A", read_restricted: false },
+    { id: 110, name: "Lv1", slug: "lv1", color: "3AB54A", parent_category_id: 11, read_restricted: true },
+    { id: 45, name: "深海幽域", slug: "deep-sea", color: "45B7D1", read_restricted: true },
+    { id: 99, name: "silver2", slug: "solve1", color: "808281", read_restricted: false }
+  ];
+  for (const cat of categories) f.api.state.categories.set(cat.id, cat);
+
+  const renderRow = (id, category_id, extra = {}) => f.api.topicRow({
+    id,
+    title: `Topic ${id}`,
+    slug: `topic-${id}`,
+    category_id,
+    posts_count: 2,
+    views: 10,
+    tags: ["ai"],
+    author: { username: "author", avatar_template: "/u/{size}.png" },
+    ...extra
+  });
+
+  // 1. Public category renders no level badge.
+  const publicRow = renderRow(1, 4);
+  assert.equal(publicRow.querySelector(".topic-level"), null);
+
+  // 2. Slug-encoded subcategory renders category -> Lv2 badge -> tag.
+  const lv2Row = renderRow(2, 40);
+  const lv2Chips = lv2Row.querySelector(".chips");
+  assert.equal(lv2Chips.children.length, 3);
+  assert.equal(lv2Chips.children[0].className, "category");
+  assert.equal(lv2Chips.children[0].textContent, "开发调优");
+  assert.equal(lv2Chips.children[1].className, "topic-level topic-level-2");
+  assert.equal(lv2Chips.children[1].textContent, "Lv2");
+  assert.equal(lv2Chips.children[2].className, "tag");
+
+  // 3. Name-suffixed subcategory deduplicates category label and renders Lv3 badge.
+  const lv3Row = renderRow(3, 360);
+  assert.equal(lv3Row.querySelector(".category").textContent, "福利羊毛");
+  assert.equal(lv3Row.querySelector(".topic-level.topic-level-3").textContent, "Lv3");
+
+  // 4. Pure-level subcategory falls back to parent category name + Lv1 badge.
+  const lv1Row = renderRow(4, 110);
+  assert.equal(lv1Row.querySelector(".category").textContent, "搞七捻三");
+  assert.equal(lv1Row.querySelector(".topic-level.topic-level-1").textContent, "Lv1");
+
+  // 5. Restricted category without lv token renders generic restricted badge.
+  const restrictedRow = renderRow(5, 45);
+  assert.equal(restrictedRow.querySelector(".category").textContent, "深海幽域");
+  assert.equal(restrictedRow.querySelector(".topic-level.topic-level-restricted").textContent, "受限");
+
+  // 6. Direct topic.required_trust_level renders matching level badge even on public category.
+  const directRow = renderRow(6, 4, { required_trust_level: 3 });
+  assert.equal(directRow.querySelector(".topic-level.topic-level-3").textContent, "Lv3");
+
+  // 7. Word-boundary guard prevents false positives on solve1 / silver2.
+  const guardRow = renderRow(7, 99);
+  assert.equal(guardRow.querySelector(".topic-level"), null);
+});

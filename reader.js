@@ -155,14 +155,75 @@
     return trigger;
   }
 
-  function categoryPill(category, interactive = true) {
+  function categoryPill(category, interactive = true, options = {}) {
     if (!category) return null;
+    const label = options.label || category.name;
     const node = interactive
-      ? button(category.name, "category", { className: "category", value: category.id })
-      : element("span", "category", category.name);
+      ? button(label, "category", { className: "category", value: category.id })
+      : element("span", "category", label);
     const dot = element("i", "category-dot");
     if (/^[a-f\d]{6}$/i.test(category.color)) dot.style.setProperty("--dot", "#" + category.color);
     node.prepend(dot);
+    return node;
+  }
+
+  const slugLevelPattern = /(?:^|[-_/\s])lv([1-4])(?:$|[-_/\s])/i;
+  const nameLevelPattern = /(?:^|[\s,，·/／\-_|(（【])lv\.?\s*([1-4])(?=$|[\s,，·/／\-_|)）】])/i;
+  const trailingLevelPattern = /[\s,，·/／\-_|]*(?:[(（【]\s*lv\.?\s*([1-4])\s*[)）】]|lv\.?\s*([1-4]))\s*$/i;
+
+  function parseTrustTier(value, pattern) {
+    if (typeof value !== "string" || !value) return null;
+    const match = value.match(pattern);
+    if (!match) return null;
+    const tier = Number(match[1]);
+    return tier >= 1 && tier <= 4 ? tier : null;
+  }
+
+  function topicAccessLevel(topic) {
+    const category = state.categories.get(topic?.category_id);
+    const parent = category?.parent_category_id != null ? state.categories.get(category.parent_category_id) : null;
+    for (const value of [
+      topic?.required_trust_level,
+      topic?.minimum_trust_level,
+      category?.required_trust_level,
+      category?.minimum_trust_level
+    ]) {
+      if (Number.isInteger(value) && value >= 1 && value <= 4) {
+        return { tier: value, label: "Lv" + value, title: "需要 Lv" + value + " 信任等级访问" };
+      }
+    }
+    const tier = parseTrustTier(category?.slug, slugLevelPattern)
+      ?? parseTrustTier(category?.name, nameLevelPattern)
+      ?? parseTrustTier(parent?.slug, slugLevelPattern)
+      ?? parseTrustTier(parent?.name, nameLevelPattern);
+    if (tier != null) {
+      return { tier, label: "Lv" + tier, title: "需要 Lv" + tier + " 信任等级访问" };
+    }
+    if (category?.read_restricted === true || parent?.read_restricted === true) {
+      return { tier: null, label: "受限", title: "仅限特定等级或权限组访问" };
+    }
+    return null;
+  }
+
+  function topicCategoryDisplay(category, parent, accessLevel) {
+    if (!category) return { label: null, showBadge: !!accessLevel };
+    if (!accessLevel?.tier) return { label: category.name, showBadge: !!accessLevel };
+    const match = typeof category.name === "string" ? category.name.match(trailingLevelPattern) : null;
+    if (match && Number(match[1] || match[2]) === accessLevel.tier) {
+      const cleaned = category.name.slice(0, match.index).trim();
+      if (cleaned) return { label: cleaned, showBadge: true };
+      if (parent?.name) return { label: parent.name, showBadge: true };
+      return { label: category.name, showBadge: false };
+    }
+    return { label: category.name, showBadge: true };
+  }
+
+  function topicLevelBadge(accessLevel) {
+    if (!accessLevel) return null;
+    const tone = accessLevel.tier ? "topic-level-" + accessLevel.tier : "topic-level-restricted";
+    const node = element("span", "topic-level " + tone, accessLevel.label);
+    node.title = accessLevel.title;
+    node.setAttribute("aria-label", accessLevel.title);
     return node;
   }
 
@@ -1151,8 +1212,16 @@
     const pin = topic.pinned || topic.pinned_globally ? element("span", "row-pin", "置顶") : null;
     if (pin) pin.title = "置顶，不表示未读";
     const title = add(element("span", "row-title"), marker, pin, element("span", "", topic.title));
-    const chips = add(element("span", "chips"), categoryPill(state.categories.get(topic.category_id), false),
-      ...(topic.tags || []).slice(0, 3).map(tag => tagPill(tag, false)));
+    const category = state.categories.get(topic.category_id);
+    const parentCategory = category?.parent_category_id != null ? state.categories.get(category.parent_category_id) : null;
+    const accessLevel = topicAccessLevel(topic);
+    const categoryDisplay = topicCategoryDisplay(category, parentCategory, accessLevel);
+    const chips = add(
+      element("span", "chips"),
+      categoryPill(category, false, categoryDisplay.label ? { label: categoryDisplay.label } : undefined),
+      categoryDisplay.showBadge ? topicLevelBadge(accessLevel) : null,
+      ...(topic.tags || []).slice(0, 3).map(tag => tagPill(tag, false))
+    );
     const author = topic.author;
     const person = add(element("span", "person"), avatar(author, 18, { interactive: true, nested: true }),
       element("span", "", author?.username || "原站用户"),
