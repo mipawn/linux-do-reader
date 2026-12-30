@@ -23,7 +23,7 @@
 
 ## 安装与更新
 
-1. 从 Releases 下载已发布的安装包并解压，或者加载当前源码目录。当前源码版本为 **1.7.15**，是否已发布以 Releases 为准。在 macOS 上，可把解压后的文件夹放在 `~/Library/Application Support/Linux DO Reader`；该目录应直接包含 [manifest.json](<manifest.json>)。
+1. 从 Releases 下载已发布的安装包并解压，或者加载当前源码目录。当前源码版本为 **1.7.16**，是否已发布以 Releases 为准。在 macOS 上，可把解压后的文件夹放在 `~/Library/Application Support/Linux DO Reader`；该目录应直接包含 [manifest.json](<manifest.json>)。
 2. 在 ego lite 或 Chrome 打开 `chrome://extensions/`，或在 Edge 打开 `edge://extensions/`。
 3. 打开「开发者模式」，点「加载已解压的扩展程序」，选择包含 [manifest.json](<manifest.json>) 的文件夹。macOS 文件选择窗口可用 `⌘⇧G` 输入目录路径。
 4. 打开或刷新 **Linux.do 首页**，默认启用阅读器。页头可切换「阅读器 / 原版」。在其他页面点击扩展图标，会新开首页，而不是接管当前页面。

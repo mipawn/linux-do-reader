@@ -109,7 +109,7 @@ function fixture(options = {}) {
   const services = {
     "service:current-user": Object.hasOwn(options, "user") ? options.user : new Record({ id: 7, username: "patrick", avatar_template: "/avatar/{size}.png", email: "private@example.test", csrf: "do-not-leak" }),
     "service:site": new Record({ categories: [{ id: 2, name: "开发", slug: "development", color: "0088CC", read_restricted: true, internal_secret: "not-public" }], top_tags: [{ id: 3, name: "js", count: 9, secret: "not-public" }] }),
-    "service:site-settings": { site_archived: options.siteArchived || false },
+    "service:site-settings": { site_archived: options.siteArchived || false, ...options.siteSettings },
     "service:app-events": appEvents,
     "service:router": router,
     "service:store": store,
@@ -121,6 +121,8 @@ function fixture(options = {}) {
     "discourse/lib/preload-store": { default: { get: key => options.preloadValues?.[key] } },
     "discourse/models/composer": { default: Composer },
     "discourse/models/draft": { default: options.noDraft ? {} : Draft },
+    ...(options.emojiModule ? { "pretty-text/emoji": options.emojiModule } : {}),
+    ...(options.getUrlModule ? { "discourse/lib/get-url": options.getUrlModule } : {}),
     ...(options.quoteModule ? { "discourse/lib/quote": options.quoteModule } : {})
   };
   window.require = name => { moduleRequests.push(name); if (!modules[name]) throw new Error("unknown module"); return modules[name]; };
@@ -849,4 +851,68 @@ test("invalid quote payloads fail before draft load or composer open", async () 
     assert.equal(f.draftGets.length, 0);
     assert.equal(f.opened.length, 0);
   }
+});
+
+test("context exposes allowlisted emoji settings and custom emojis from preload or pretty-text/emoji", async () => {
+  // Preload customEmoji keeps only allowlisted fields and drops creator/internal metadata.
+  const preloadedCtx = fixture({
+    siteSettings: {
+      emoji_set: "twemoji",
+      enable_emoji: true,
+      discourse_reactions_reaction_for_like: "heart",
+      discourse_reactions_enabled_reactions: "heart|tieba_087|bili_057",
+      discourse_reactions_allow_any_emoji: false,
+      secret_setting: "do-not-leak"
+    },
+    preloadValues: {
+      customEmoji: [
+        { name: "tieba_087", url: "https://cdn3.ldstatic.com/tieba.png", group: "贴吧", created_by: "not-public" },
+        { name: "TIEBA_087", url: "https://cdn3.ldstatic.com/dup.png", group: "dup" },
+        { name: "bili_057", url: "https://cdn3.ldstatic.com/bili.png", group: "b站" }
+      ]
+    }
+  });
+  const preRes = await preloadedCtx.request("context");
+  assert.equal(preRes.ok, true);
+  assert.deepEqual(preRes.result.siteSettings, {
+    emoji_set: "twemoji",
+    enable_emoji: true,
+    discourse_reactions_reaction_for_like: "heart",
+    discourse_reactions_enabled_reactions: "heart|tieba_087|bili_057",
+    discourse_reactions_allow_any_emoji: false
+  });
+  assert.deepEqual(preRes.result.customEmoji, [
+    { name: "tieba_087", url: "https://cdn3.ldstatic.com/tieba.png", group: "贴吧" },
+    { name: "bili_057", url: "https://cdn3.ldstatic.com/bili.png", group: "b站" }
+  ]);
+  assert.doesNotMatch(JSON.stringify(preRes), /do-not-leak|not-public|created_by|secret_setting/);
+
+  // Missing #data-preloaded and PreloadStore.customEmoji falls back to pretty-text/emoji without network calls.
+  const builtOpts = [];
+  const urls = new Map([
+    ["tieba_087", "https://cdn3.ldstatic.com/original/tieba_087.png?v=16"],
+    ["bili_057", "https://cdn3.ldstatic.com/original/bili_057.png?v=16"]
+  ]);
+  const runtimeCtx = fixture({
+    siteSettings: {
+      emoji_set: "twemoji",
+      enable_emoji: true,
+      discourse_reactions_reaction_for_like: "heart",
+      discourse_reactions_enabled_reactions: "heart|+1|tieba_087|bili_057"
+    },
+    emojiModule: {
+      emojiSearch: () => ["heart", "+1", "tieba_087"],
+      isCustomEmoji: name => urls.has(name),
+      buildEmojiUrl: (name, opts) => { builtOpts.push({ name, opts }); return urls.get(name) || null; }
+    },
+    getUrlModule: { getURLWithCDN: value => value }
+  });
+  const rtRes = await runtimeCtx.request("context");
+  assert.equal(rtRes.ok, true);
+  assert.deepEqual(rtRes.result.customEmoji, [
+    { name: "tieba_087", url: "https://cdn3.ldstatic.com/original/tieba_087.png?v=16", group: "自定义" },
+    { name: "bili_057", url: "https://cdn3.ldstatic.com/original/bili_057.png?v=16", group: "自定义" }
+  ]);
+  assert.equal(builtOpts[0].opts.emojiSet, "twemoji");
+  assert.equal(runtimeCtx.draftGets.length, 0);
 });

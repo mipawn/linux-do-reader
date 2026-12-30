@@ -298,6 +298,62 @@ test("preloaded list reuse skips non-home initial routes, mismatched feeds, and 
   }
 });
 
+test("document_start MutationObserver captures #data-preloaded before cleanup removes it", async () => {
+  let preloadedNode = null;
+  let observerCallback = null;
+  let disconnected = false;
+  const calls = [];
+  class FakeObserver {
+    constructor(callback) { observerCallback = callback; }
+    observe() {}
+    disconnect() { disconnected = true; }
+  }
+  const context = vm.createContext({
+    URL, URLSearchParams, Intl, AbortController, DOMException, setTimeout, clearTimeout,
+    MutationObserver: FakeObserver,
+    performance: { now: () => 0 }, location: new URL("https://linux.do/"),
+    document: {
+      readyState: "loading",
+      documentElement: {},
+      addEventListener() {},
+      getElementById: id => id === "data-preloaded" ? preloadedNode : null
+    },
+    LDNavigation: navigationFixture()
+  });
+  vm.runInContext(source("forum.js"), context);
+  context.LDForum.feed = async (...args) => { calls.push(args); return { rows: [{ id: 99, title: "network" }], tags: [], next: null }; };
+  const script = source("reader.js").replace("  const requestedAtStart = requestedURL();", `
+    root = { querySelector: () => ({ scrollTop: 0 }) };
+    renderList = renderListFooter = renderFilters = renderChallengeBanner = () => {};
+    clearTopic = () => { state.selected = null; state.detail = null; };
+    globalThis.testReader = { state, loadList };
+    const requestedAtStart = false;
+  `);
+  vm.runInContext(script, context);
+  assert.equal(typeof observerCallback, "function", "observer is registered during document_start");
+
+  // Streamed partial JSON does not lock in failure or disconnect prematurely.
+  preloadedNode = { textContent: '{"topic_list":' };
+  observerCallback();
+  assert.equal(disconnected, false);
+
+  // Completed JSON is captured and observer disconnects immediately.
+  preloadedNode = { textContent: JSON.stringify({
+    topic_list: JSON.stringify({
+      more_topics_url: "/latest?page=1",
+      topics: [{ id: 42, title: "早期捕获的话题", posters: [] }]
+    })
+  }) };
+  observerCallback();
+  assert.equal(disconnected, true);
+
+  // Simulate discourse-optimize removing #data-preloaded before DOMContentLoaded.
+  preloadedNode = null;
+  await context.testReader.loadList(false, false, { usePreloaded: true });
+  assert.equal(calls.length, 0, "captured preload avoids /latest.json fetch after DOM cleanup");
+  assert.equal(context.testReader.state.rows[0].title, "早期捕获的话题");
+});
+
 function lifecycleNode(connected = false) {
   const attributes = new Map(), classes = new Set(), properties = new Map();
   const node = {

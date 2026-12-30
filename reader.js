@@ -362,16 +362,33 @@
   // preloaded JSON script. Reading it keeps reactions and boosts offline: no
   // extra request, and custom emoji keep their real upload urls.
   let preloadedOnce;
+  let preloadObserver;
+  function stopPreloadCapture() {
+    preloadObserver?.disconnect();
+    preloadObserver = null;
+  }
   function preloaded() {
     if (preloadedOnce) return preloadedOnce;
     try {
       const node = document.getElementById?.("data-preloaded");
       const raw = node?.textContent?.trim() ? node.textContent : (node?.dataset?.preloaded || node?.getAttribute?.("data-preloaded"));
-      preloadedOnce = parsePayload(raw) || null;
+      const parsed = parsePayload(raw);
+      if (parsed && typeof parsed === "object") {
+        preloadedOnce = parsed;
+        settingsOnce = null;
+        emojiCatalog = null;
+        stopPreloadCapture();
+      }
     } catch {
       preloadedOnce = null;
     }
-    return preloadedOnce;
+    return preloadedOnce || null;
+  }
+  function startPreloadCapture() {
+    if (preloaded() || document.readyState !== "loading") return;
+    if (typeof MutationObserver !== "function" || !document.documentElement) return;
+    preloadObserver = new MutationObserver(() => { preloaded(); });
+    preloadObserver.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
   }
 
   function preloadedFeed(path) {
@@ -400,7 +417,13 @@
 
   let settingsOnce;
   function readerSettings() {
-    if (!settingsOnce) settingsOnce = parsePayload(preloaded()?.siteSettings) || {};
+    if (settingsOnce) return settingsOnce;
+    const pre = parsePayload(preloaded()?.siteSettings);
+    const native = state.nativeContext?.siteSettings;
+    const hasPre = !!pre && typeof pre === "object";
+    const hasNative = !!native && typeof native === "object";
+    if (!hasPre && !hasNative) return {};
+    settingsOnce = { ...(hasPre ? pre : {}), ...(hasNative ? native : {}) };
     return settingsOnce;
   }
 
@@ -409,20 +432,36 @@
     return typeof value === "string" && value ? value : "heart";
   }
 
+  function appendCustomEmojis(catalog, seen, raw) {
+    const addEntry = (name, entry) => {
+      if (typeof name !== "string" || !name) return;
+      const url = typeof entry === "string" ? entry : entry?.url;
+      if (typeof url !== "string" || !url) return;
+      const key = name.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      catalog.custom.set(key, url);
+      const group = typeof entry?.group === "string" && entry.group ? entry.group : "表情";
+      catalog.list.push({ name, group, url });
+    };
+    if (Array.isArray(raw)) {
+      for (const emoji of raw) addEntry(emoji?.name, emoji);
+    } else if (raw && typeof raw === "object") {
+      for (const [name, entry] of Object.entries(raw)) addEntry(name, entry);
+    }
+  }
+
   let emojiCatalog;
   function emojiSources() {
     if (emojiCatalog) return emojiCatalog;
     const catalog = { set: "twemoji", custom: new Map(), list: [] };
     const settings = readerSettings();
     if (typeof settings.emoji_set === "string" && /^[a-z0-9_-]+$/i.test(settings.emoji_set)) catalog.set = settings.emoji_set;
-    const custom = parsePayload(preloaded()?.customEmoji);
-    for (const emoji of Array.isArray(custom) ? custom : []) {
-      if (typeof emoji?.name === "string" && emoji.name && typeof emoji?.url === "string" && emoji.url) {
-        catalog.custom.set(emoji.name.toLowerCase(), emoji.url);
-        catalog.list.push({ name: emoji.name, group: typeof emoji.group === "string" && emoji.group ? emoji.group : "表情", url: emoji.url });
-      }
-    }
-    emojiCatalog = catalog;
+    const seen = new Set();
+    const store = preloaded();
+    appendCustomEmojis(catalog, seen, parsePayload(store?.customEmoji));
+    appendCustomEmojis(catalog, seen, state.nativeContext?.customEmoji);
+    if (store || state.nativeContext) emojiCatalog = catalog;
     return catalog;
   }
 
@@ -918,7 +957,9 @@
         const image = element("img");
         image.alt = "";
         image.loading = "lazy";
-        image.src = emojiSource(emoji.name) || "";
+        const source = emojiSource(emoji.name) || "";
+        image.referrerPolicy = imageReferrerPolicy(forum.safeURL(source));
+        image.src = source;
         item.append(image);
         grid.append(item);
       }
@@ -3372,6 +3413,8 @@
       const context = await getNativeClient().context();
       if (controller.signal.aborted) return;
       state.nativeContext = context;
+      settingsOnce = null;
+      emojiCatalog = null;
       state.user = context.user || null;
       forum.setLoggedIn?.(!!state.user);
       state.categories = new Map((context.categories || []).map(category => [category.id, category]));
@@ -3404,6 +3447,10 @@
     if (state.openMenu && ["categories", "tags"].includes(state.openMenu.name) && $("#menu input")?.value === "") {
       populateMenu(state.openMenu.name);
       $("#menu input")?.focus({ preventScroll: true });
+    } else if (state.openMenu?.name === "reactions") {
+      populateMenu("reactions");
+    } else if (state.openMenu?.name === "boost" && $("#boost-editor")?.dataset?.empty === "true") {
+      populateMenu("boost");
     }
   }
 
@@ -3602,6 +3649,8 @@
 
   const requestedAtStart = requestedURL();
   function initialize() {
+    preloaded();
+    stopPreloadCapture();
     modeSwitch = element("div", "ld-reader-modes");
     modeSwitch.id = "linux-do-reader-mode-switch";
     const controls = element("div", "ld-reader-mode-options");
@@ -3684,6 +3733,7 @@
     window.addEventListener("hashchange", () => { if (requestedURL()) openFromURL(); });
   }
 
+  startPreloadCapture();
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initialize, { once: true });
   else initialize();
 })();

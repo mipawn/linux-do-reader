@@ -1204,3 +1204,70 @@ test("selection quote bar supports reply quote, nested attribution, copy quote, 
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(f.calls.copied.at(-1), '[quote="bob, post:2, topic:123"]\nfirst :smile:\n\nsecond line\n[/quote]\n\n');
 });
+
+test("nativeContext unlocks empty emoji cache and refreshes open reaction/boost menus", async () => {
+  const f = fixture({
+    posts: [
+      post(1, {
+        reactions: [{ id: "heart", count: 2 }, { id: "tieba_087", count: 1 }, { id: "bili_057", count: 1 }],
+        reaction_users_count: 4,
+        can_boost: true,
+        boosts: []
+      })
+    ],
+    nativeContext: {
+      user: { id: 7, username: "me" },
+      categories: [],
+      tags: [],
+      siteSettings: {
+        emoji_set: "twemoji",
+        enable_emoji: true,
+        discourse_reactions_reaction_for_like: "heart",
+        discourse_reactions_enabled_reactions: "heart|+1|tieba_087|bili_057"
+      },
+      customEmoji: [
+        { name: "tieba_087", url: "https://cdn3.ldstatic.com/tieba_087.png?v=16", group: "贴吧" },
+        { name: "bili_057", url: "https://cdn3.ldstatic.com/bili_057.png?v=16", group: "b站" }
+      ]
+    }
+  });
+  // Render and open reactions menu BEFORE loadContext resolves (no #data-preloaded).
+  f.render();
+  const trigger = f.root.querySelector('.reaction-action[data-action="react"]');
+  f.api.openMenu("reactions", trigger, { post: f.detail.posts.get(101), width: 276 });
+  assert.equal(f.root.querySelectorAll(".reaction-choice").length, 1, "before context only fallback main heart exists");
+
+  // Once nativeContext arrives, settings and customEmoji are populated and open reaction menu refreshes.
+  await f.api.loadContext();
+  const choices = f.root.querySelectorAll(".reaction-choice");
+  assert.deepEqual(choices.map(c => c.dataset.value), ["heart", "+1", "tieba_087", "bili_057"]);
+  assert.equal(choices[2].querySelector("img").src, "https://cdn3.ldstatic.com/tieba_087.png?v=16");
+  assert.equal(choices[3].querySelector("img").src, "https://cdn3.ldstatic.com/bili_057.png?v=16");
+
+  // Reading view summary also resolves custom emojis to real CDN images instead of :name: fallbacks.
+  const summarySources = f.root.querySelectorAll(".post-reactions .reaction-emoji").map(img => img.src);
+  assert.deepEqual(summarySources, [
+    "/images/emoji/twemoji/heart.png",
+    "https://cdn3.ldstatic.com/bili_057.png?v=16",
+    "https://cdn3.ldstatic.com/tieba_087.png?v=16"
+  ]);
+
+  // Boost composer palette lists custom emojis with proper URLs and referrerPolicy.
+  const boostTrigger = f.root.querySelector('[data-action="boost-compose"]');
+  f.api.openMenu("boost", boostTrigger, { post: f.detail.posts.get(101), width: 332 });
+  const boostImgs = f.root.querySelectorAll(".boost-emoji img");
+  assert.deepEqual(boostImgs.map(img => img.src), [
+    "https://cdn3.ldstatic.com/tieba_087.png?v=16",
+    "https://cdn3.ldstatic.com/bili_057.png?v=16"
+  ]);
+  assert.equal(boostImgs[0].referrerPolicy, "no-referrer");
+});
+
+test("reaction picker CSS constrains fallback emoji labels against overlapping", () => {
+  const css = readFileSync(new URL("../reader.css", import.meta.url), "utf8");
+  const choiceRule = css.match(/\.reaction-choice\s*\{([^}]+)\}/)?.[1] || "";
+  const nameRule = css.match(/\.reaction-choice\s+\.reaction-name\s*\{([^}]+)\}/)?.[1] || "";
+  assert.match(choiceRule, /overflow:\s*hidden/);
+  assert.match(nameRule, /overflow:\s*hidden/);
+  assert.match(nameRule, /text-overflow:\s*ellipsis/);
+});

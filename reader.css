@@ -367,10 +367,11 @@ a.author-name:hover { color: var(--accent-text); text-decoration: underline; }
 .reaction-action .ic { --icon-size: 16px; }
 .reaction-action .reaction-emoji { display: block; width: 18px; height: 18px; }
 .reaction-picker { display: grid; grid-template-columns: repeat(6, 1fr); gap: 2px; padding: 2px 0 4px; }
-.reaction-choice { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 7px; }
+.reaction-choice { display: grid; place-items: center; width: 38px; height: 38px; padding: 0 2px; border-radius: 7px; overflow: hidden; }
 .reaction-choice:hover:not(:disabled) { background: var(--hover); }
 .reaction-choice.checked { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-line); }
 .reaction-choice .reaction-emoji { display: block; width: 22px; height: 22px; }
+.reaction-choice .reaction-name { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; line-height: 1.2; }
 .post-boost-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
 .boost-action { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--paper); color: var(--muted); font-size: 12px; }
 .boost-action:hover:not(:disabled) { color: var(--accent-text); background: var(--accent-soft); border-color: var(--accent-line); }

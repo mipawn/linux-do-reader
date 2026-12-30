@@ -175,8 +175,84 @@
     } catch { return null; }
   }
 
+  const emojiSettingFields = [
+    "emoji_set",
+    "enable_emoji",
+    "discourse_reactions_reaction_for_like",
+    "discourse_reactions_enabled_reactions",
+    "discourse_reactions_allow_any_emoji"
+  ];
+  const maxCustomEmojis = 2000;
+
   function readSettings(container) {
     return lookup(container, "service:site-settings") || preload("siteSettings") || {};
+  }
+
+  function normalizeCustomEmojiEntry(name, entry, fallbackGroup) {
+    if (typeof name !== "string") return null;
+    const cleanName = name.trim().slice(0, 120);
+    if (!cleanName) return null;
+    const rawUrl = typeof entry === "string" ? entry : entry?.url;
+    if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
+    const url = rawUrl.trim().slice(0, 4096);
+    const rawGroup = typeof entry?.group === "string" && entry.group.trim() ? entry.group.trim() : fallbackGroup;
+    return rawGroup ? { name: cleanName, url, group: rawGroup.slice(0, 120) } : { name: cleanName, url };
+  }
+
+  function appendCustomEmoji(list, seen, name, entry, fallbackGroup) {
+    if (list.length >= maxCustomEmojis) return;
+    const normalized = normalizeCustomEmojiEntry(name, entry, fallbackGroup);
+    if (!normalized) return;
+    const key = normalized.name.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    list.push(normalized);
+  }
+
+  function readCustomEmojis(settings) {
+    const list = [];
+    const seen = new Set();
+    const raw = preload("customEmoji");
+    if (Array.isArray(raw)) {
+      for (const entry of raw) appendCustomEmoji(list, seen, entry?.name, entry, "表情");
+    } else if (raw && typeof raw === "object") {
+      for (const [name, entry] of Object.entries(raw)) appendCustomEmoji(list, seen, name, entry, "表情");
+    }
+    if (list.length) return list;
+
+    const emojiModule = requireModule("pretty-text/emoji");
+    if (typeof emojiModule?.isCustomEmoji !== "function" || typeof emojiModule?.buildEmojiUrl !== "function") return list;
+    const getUrlMod = requireModule("discourse/lib/get-url");
+    const getURL = getUrlMod?.getURLWithCDN || getUrlMod?.default || (value => value);
+    const opts = {
+      getURL,
+      emojiSet: typeof settings?.emoji_set === "string" && settings.emoji_set ? settings.emoji_set : "twemoji",
+      enableEmojiShortcuts: true,
+      externalEmojiUrl: typeof settings?.external_emoji_url === "string" ? settings.external_emoji_url : ""
+    };
+    const candidates = [];
+    try {
+      const searched = emojiModule.emojiSearch?.("");
+      if (Array.isArray(searched)) candidates.push(...searched);
+    } catch { /* Missing search index still allows checking configured reaction ids. */ }
+    if (typeof settings?.discourse_reactions_enabled_reactions === "string") {
+      candidates.push(...settings.discourse_reactions_enabled_reactions.split("|"));
+    }
+    if (typeof settings?.discourse_reactions_reaction_for_like === "string") {
+      candidates.push(settings.discourse_reactions_reaction_for_like);
+    }
+    for (const candidate of candidates) {
+      if (list.length >= maxCustomEmojis) break;
+      const name = typeof candidate === "string" ? candidate.trim() : "";
+      if (!name || seen.has(name.toLowerCase())) continue;
+      let isCustom = false;
+      try { isCustom = !!emojiModule.isCustomEmoji(name); } catch { isCustom = false; }
+      if (!isCustom) continue;
+      let url = null;
+      try { url = emojiModule.buildEmojiUrl(name, opts); } catch { url = null; }
+      if (typeof url === "string" && url.trim()) appendCustomEmoji(list, seen, name, url, "自定义");
+    }
+    return list;
   }
 
   function context() {
@@ -184,6 +260,7 @@
     if (container) attachEvents(container);
     const currentUser = lookup(container, "service:current-user") || preload("currentUser");
     const site = lookup(container, "service:site") || preload("site") || {};
+    const settings = readSettings(container);
     const categories = get(site, "categories") || [];
     const tags = get(site, "top_tags") || get(site, "tags") || [];
     return {
@@ -193,7 +270,9 @@
           ? (get(currentUser, "visibleGroups") || get(currentUser, "groups")).slice(0, 1000).map(group => pick(group, ["id", "name"])) : []
       } : null,
       categories: Array.isArray(categories) ? categories.slice(0, 1000).map(category => pick(category, ["id", "name", "slug", "color", "text_color", "parent_category_id", "position", "description_text", "read_restricted"])) : [],
-      tags: Array.isArray(tags) ? tags.slice(0, 1000).map(tag => typeof tag === "string" ? { name: tag.slice(0, 256) } : pick(tag, ["id", "name", "slug", "count", "topic_count"])) : []
+      tags: Array.isArray(tags) ? tags.slice(0, 1000).map(tag => typeof tag === "string" ? { name: tag.slice(0, 256) } : pick(tag, ["id", "name", "slug", "count", "topic_count"])) : [],
+      siteSettings: pick(settings, emojiSettingFields),
+      customEmoji: readCustomEmojis(settings)
     };
   }
 
